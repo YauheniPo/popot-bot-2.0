@@ -30,7 +30,7 @@ def _validate_output_dir(output_dir: Path) -> Path:
 
 
 def _validate_report(raw: dict, draft: str, items: list[dict], *,
-                     citation_items: list[dict] | None = None) -> None:
+                     citation_items: list[dict] | None = None, check_language: bool = False) -> None:
     """Validate report structure and content against collected items."""
     run_id = raw.get("run_id", "")
     if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
@@ -43,7 +43,7 @@ def _validate_report(raw: dict, draft: str, items: list[dict], *,
     _validate_citations(draft, citation_items if citation_items is not None else items)
     for index, (heading, item) in enumerate(zip(headings, items), 1):
         section_end = headings[index].start() if index < len(headings) else len(draft)
-        _validate_section(heading, draft[heading.end():section_end], item, index)
+        _validate_section(heading, draft[heading.end():section_end], item, index, check_language=check_language)
 
 
 def _validate_citations(draft: str, items: list[dict]) -> None:
@@ -62,17 +62,30 @@ def is_empty_analysis(text: str) -> bool:
     return not content or bool(re.fullmatch(r"(?:Информация отсутствует\s*)+", content, re.I))
 
 
-def _validate_section(heading, section: str, item: dict, index: int) -> None:
+def language_issue(body: str, item: dict) -> str:
+    prose = URL.sub("", body)
+    if re.search(r"[А-Яа-яЁё][㐀-鿿]|[㐀-鿿][А-Яа-яЁё]", prose):
+        return "mixed Cyrillic and Han characters inside a word"
+    context = f"{item['title']} {item.get('evidence', '')} {prose}"
+    if (re.search(r"\bsoundness\b", context, re.I)
+            and re.search(r"\bзвуков\w*\s+(?:баг|ошибк)\w*", prose, re.I)):
+        return "translate soundness in context as correctness of the proof checker"
+    return ""
+
+
+def _validate_section(heading, section: str, item: dict, index: int, *, check_language: bool = False) -> None:
     if heading.group(1) != str(index) or heading.group(2).strip() != item["title"]:
         raise ValueError("report title or order differs from collected items")
     roles = re.findall(r"^### (Junior|Senior|Manager)$", section, re.M)
     if roles != ["Junior", "Senior", "Manager"]:
         raise ValueError("report requires Junior, Senior, Manager in that order")
     role_sections = re.split(r"^### (?:Junior|Senior|Manager)$", section, flags=re.M)[1:]
-    for body in role_sections:
+    for role, body in zip(roles, role_sections):
         body = re.split(r"^## ", body, maxsplit=1, flags=re.M)[0]
         if is_empty_analysis(body):
             raise ValueError("report role analysis is empty or contains only placeholders")
+        if check_language and (issue := language_issue(body, item)):
+            raise ValueError(f"item {index}, {role}: {issue}")
     section_urls = {match.group().rstrip(".,;") for match in URL.finditer(section)}
     if not set(item.get("urls", [])) <= section_urls:
         raise ValueError("report item is missing source URLs")
@@ -110,7 +123,7 @@ def complete_missing_analysis(raw: dict, draft: str) -> str:
         if existing:
             heading, body = existing
             try:
-                _validate_section(heading, body, item, index)
+                _validate_section(heading, body, item, index, check_language=True)
                 _validate_citations(body, items)
             except ValueError:
                 existing = None
@@ -179,7 +192,7 @@ def finalize(raw: dict, draft: str, output_dir: Path) -> Path:
 
 def stage(raw: dict, draft: str, state_dir: Path) -> Path:
     """Keep the full analysis private until its Telegram cards have been rated."""
-    _validate_report(raw, draft, raw.get("items", []))
+    _validate_report(raw, draft, raw.get("items", []), check_language=True)
     draft = _complete_source_availability(draft, raw.get("source_issues", []))
     _validate_source_availability(draft, raw.get("source_issues", []))
     state_dir = _validate_output_dir(state_dir)

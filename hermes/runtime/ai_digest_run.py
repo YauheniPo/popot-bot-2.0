@@ -35,7 +35,9 @@ class DigestRun:
                 "For this execution run python3 " + shlex.quote(str(self.collector))
                 + " --run-id " + self.run_id + " --state-dir " + shlex.quote(str(self.state))
                 + " with the requested --mode and limits from sources.json. "
-                "The collector already excludes previously delivered stories. Do not add manual "
+                "The collector already excludes previously delivered stories and selects daily items using "
+                "verified primary sources and the owner's ratings. Use its final items unchanged, "
+                "even if fewer than requested. Do not read feedback again or add manual "
                 "deduplication from previous-run prose, remove items, or create a filtered JSON. "
                 "Read the original collection at " + str(self.raw_path)
                 + ". Write all selected items and their Russian Junior/Senior/Manager analysis to "
@@ -89,7 +91,7 @@ class DigestRun:
         self._path(self.staged_path)
         draft = self._analysis(self.staged_path if self.staged_path.exists() else self.draft_path)
         try:
-            self.finalizer._validate_report(raw, draft, raw["items"])
+            self.finalizer._validate_report(raw, draft, raw["items"], check_language=True)
             if self.staged_path.exists():
                 self.finalizer._validate_source_availability(draft, raw.get("source_issues", []))
             else:

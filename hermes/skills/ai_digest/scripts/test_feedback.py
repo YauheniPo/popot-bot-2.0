@@ -5,6 +5,7 @@ import io
 from contextlib import redirect_stdout
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import unittest
@@ -31,6 +32,36 @@ class FeedbackTests(unittest.TestCase):
         self.item = {"title": "New agent toolkit", "url": "https://example.org/tool",
                      "source_ids": ["github-trending"], "category": "project",
                      "subcategory": "Agents", "evidence": "A coding agent toolkit"}
+
+    def test_personalization_requires_owner_for_every_active_digest_job(self):
+        jobs = self.state / "jobs.json"
+        known = {"skills": "ai_digest", "origin": {"user_id": "9"}}
+        jobs.write_text(json.dumps({"jobs": [known]}))
+        self.assertEqual(owner_for_digest_jobs(jobs), "9")
+        jobs.write_text(json.dumps({"jobs": [known, {"skills": ["ai_digest"], "origin": {}}]}))
+        self.assertIsNone(owner_for_digest_jobs(jobs))
+
+    def test_replay_excludes_later_ratings_and_compares_identical_observed_pairs(self):
+        from feedback import compare_run
+        raw = {"mode": "daily", "run_id": self.RUN_ID, "generated_at": "2026-09-28T09:00:00Z",
+               "items": []}
+        path = self.state / f"raw-{self.RUN_ID}.json"
+        for i, (run, when, score) in enumerate([
+            ("earlier", "2026-09-27", 3), ("later", "2026-09-29", 1),
+            (self.RUN_ID, "2026-09-28", 1), (self.RUN_ID, "2026-09-28", 3)]):
+            item = {**self.item, "url": f"https://example.org/{i}", "title": str(i)}
+            card, _ = self.store.reserve_card(run, item, "chat", "", "9")
+            self.store.mark_sent(card, i + 1)
+            with patch("feedback._utc_now", return_value=when + "T12:00:00+00:00"):
+                self.store.rate(card, "chat", i + 1, "9", score)
+            if run == self.RUN_ID:
+                raw["items"].append(item)
+        path.write_text(json.dumps(raw))
+        with patch("selection._ask_hermes", return_value=[1, 0]) as ask:
+            report = compare_run(path, self.state, "9")
+        self.assertEqual([r["title"] for r in ask.call_args.args[0]["examples"]], ["0"])
+        self.assertEqual(report["baseline"]["correct_order"], 0)
+        self.assertEqual(report["replay"], {"rated": 2, "pairs_3_vs_1": 1, "correct_order": 1})
 
     def test_rating_is_bound_to_owner_message_and_can_be_changed(self):
         card_id, fresh = self.store.reserve_card(self.RUN_ID, self.item, "-1001", "42", "9")
@@ -173,6 +204,47 @@ Sources: https://example.org/tool
         with self.assertRaisesRegex(ValueError, 'source description unavailable'):
             _card_text(dict(self.item, evidence=''), 1, 1, analysis)
 
+    def test_card_shortens_at_sentence_or_word_boundary(self):
+        from feedback import _card_text
+        for body, ending in (("Итог подтверждён. " + "детали " * 110, "Итог подтверждён."),
+                             ("материал " * 95, "материал…")):
+            summary = _card_text(self.item, 1, 1, body).split("\n\n")[1]
+            self.assertLessEqual(len(summary), 650)
+            self.assertTrue(summary.endswith(ending), summary)
+        evidence = "Source summary. " + "details " * 100
+        self.assertIn("Source summary. Анализ недоступен.",
+                      _card_text(dict(self.item, evidence=evidence), 1, 1))
+
+    def test_after_card_summary_includes_all_sites_and_preserves_legacy_runs(self):
+        raw = self.state / f"raw-{self.RUN_ID}.json"
+        archive = {"run_id": self.RUN_ID, "items": [self.item]}
+        def summary():
+            raw.write_text(json.dumps(archive))
+            return extract_cards_marker(f"NEWS_CARDS:{raw}", {"skill": "ai_digest"}, self.state)[0]
+
+        self.assertNotIn("Отчёт о сборе", summary())
+        archive["request_report"] = {"candidate_links": 12, "selected_links": 2, "requested_urls": 4,
+                                     "by_host": {"example.org": {"ok": 3, "failed": 1},
+                                                 "other.org": {"ok": 0, "failed": 2}}}
+        report = summary()
+        for expected in ("Ссылок на материалы рассмотрено: 12", "в анализе выпуска: 2",
+                         "Уникальных адресов запрошено: 4", "Запросов: 6", "успешных: 3", "неуспешных: 3",
+                         "example.org — 3 / 1", "other.org — 0 / 2"):
+            self.assertIn(expected, report)
+
+    def test_summary_uses_scheduler_time_and_reports_degraded_search(self):
+        raw = self.state / f"raw-{self.RUN_ID}.json"
+        raw.write_text(json.dumps({"run_id": self.RUN_ID, "items": [self.item],
+                                  "source_stats": {"a": {"unresponsive_engines": 5}, "b": {}}}))
+        for date, hour in (("2099-11-28", "08:00"), ("2099-07-28", "09:00")):
+            job = {"skill": "ai_digest", "next_run_at": date + "T07:00:00+00:00"}
+            clean, _ = extract_cards_marker(f"NEWS_CARDS:{raw}", job, self.state)
+            self.assertIn(f"{date} {hour} (Europe/Warsaw)", clean)
+            self.assertIn("1 из 2", clean)
+        for value in ("2020-11-28T07:00:00+00:00", "2099-07-28T07:00:00", None):
+            clean, _ = extract_cards_marker(f"NEWS_CARDS:{raw}", {"skill": "ai_digest", "next_run_at": value}, self.state)
+            self.assertNotIn("Europe/Warsaw", clean)
+
     def test_card_preserves_substantive_analysis_with_missing_detail(self):
         from feedback import _card_text
 
@@ -260,6 +332,68 @@ Sources: https://example.org/tool
         with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
             deliver_cards(raw, self.state, {"chat_id": "1"}, "9", retry_send)
         retry_send.assert_not_called()
+
+    def test_ten_card_delivery_continues_after_lost_receipt_and_on_replay(self):
+        raw = self.state / f"raw-{self.RUN_ID}.json"
+        items = [dict(self.item, url=f"https://example.org/{i}") for i in range(1, 11)]
+        raw.write_text(json.dumps({"run_id": self.RUN_ID, "items": items}))
+        target = {"chat_id": "1"}
+        attempts = []
+
+        def telegram(request, timeout):
+            index = int(json.loads(request.data)["text"].split("/")[0])
+            attempts.append(index)
+            if index == 6:
+                raise URLError(ConnectionResetError("private transport details"))
+            return io.BytesIO(json.dumps({"ok": True, "result": {"message_id": index}}).encode())
+
+        with patch("feedback.urlopen", side_effect=telegram), patch("feedback.time.sleep"):
+            with self.assertRaisesRegex(RuntimeError, r"9/10.*6.*ConnectionResetError") as caught:
+                deliver_cards_to_telegram(raw, self.state, target, "9", "test-token")
+            self.assertNotIn("private transport details", str(caught.exception))
+            self.assertEqual(attempts, list(range(1, 11)))
+            self.assertEqual(self.store.stats("9")["delivered_cards"], 9)
+            with self.assertRaisesRegex(RuntimeError, r"9/10.*6.*unconfirmed"):
+                deliver_cards_to_telegram(raw, self.state, target, "9", "test-token")
+            self.assertEqual(attempts, list(range(1, 11)))
+
+    def test_replay_of_interrupted_run_delivers_only_untouched_cards(self):
+        raw = self.state / f"raw-{self.RUN_ID}.json"
+        items = [dict(self.item, url=f"https://example.org/{i}") for i in range(1, 11)]
+        raw.write_text(json.dumps({"run_id": self.RUN_ID, "items": items}))
+        for index, item in enumerate(items[:6]):
+            card, _ = self.store.reserve_card(self.RUN_ID, item, "1", "", "9", index)
+            if index < 5:
+                self.store.mark_sent(card, index + 1)
+        send = Mock(side_effect=range(7, 11))
+        with patch("feedback.time.sleep"), self.assertRaisesRegex(RuntimeError, r"9/10.*6.*unconfirmed"):
+            deliver_cards(raw, self.state, {"chat_id": "1"}, "9", send)
+        self.assertEqual([c.args[2].split(" · ")[0] for c in send.call_args_list],
+                         ["7/10", "8/10", "9/10", "10/10"])
+
+    def test_pre_send_dns_failure_retries_then_leaves_card_available_for_replay(self):
+        raw = self.state / f"raw-{self.RUN_ID}.json"
+        raw.write_text(json.dumps({"run_id": self.RUN_ID, "items": [self.item]}))
+        args = (raw, self.state, {"chat_id": "1"}, "9", "test-token")
+        dns_error = URLError(socket.gaierror(socket.EAI_AGAIN, "private hostname"))
+        with patch("feedback.urlopen", side_effect=dns_error) as request, patch("feedback.time.sleep"):
+            with self.assertRaisesRegex(RuntimeError, r"0/1.*1.*gaierror") as caught:
+                deliver_cards_to_telegram(*args)
+            self.assertNotIn("private hostname", str(caught.exception))
+            self.assertEqual(request.call_count, 2)
+        receipt = io.BytesIO(b'{"ok":true,"result":{"message_id":7}}')
+        with patch("feedback.urlopen", side_effect=[dns_error, receipt]) as request, patch("feedback.time.sleep"):
+            self.assertEqual(deliver_cards_to_telegram(*args), 1)
+            self.assertEqual(deliver_cards_to_telegram(*args), 0)
+            self.assertEqual(request.call_count, 2)
+
+    def test_network_error_reading_receipt_never_repeats_post(self):
+        response = io.BytesIO()
+        response.read = Mock(side_effect=ConnectionRefusedError("after send"))
+        with patch("feedback.urlopen", return_value=response) as request, patch("feedback.time.sleep"):
+            with self.assertRaisesRegex(RuntimeError, "ConnectionRefusedError"):
+                telegram_send("test-token", "sendMessage", {"chat_id": "1"})
+        request.assert_called_once()
 
     def test_marker_uses_raw_item_count_instead_of_agent_estimate(self):
         raw = self.state / f"raw-{self.RUN_ID}.json"

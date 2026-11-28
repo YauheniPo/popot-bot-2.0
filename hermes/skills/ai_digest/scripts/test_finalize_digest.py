@@ -33,6 +33,18 @@ Impact. Use: estimate cost.
 
 
 class FinalizeDigestTests(unittest.TestCase):
+    def test_staging_reports_corrupt_russian_and_contextual_mistranslation(self):
+        item = {**RAW["items"][0], "evidence": "soundness bugs in proof checkers"}
+        raw = {**RAW, "items": [item]}
+        for text, diagnostic in (("Данные из公開ых таблиц.", "mixed"), ("Описаны звуковые баги.", "soundness")):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as directory:
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    stage(raw, VALID.replace("What changed.", text), Path(directory))
+        with tempfile.TemporaryDirectory() as directory:
+            stage(raw, VALID.replace("What changed.", "Данные «公開» из таблиц. Ошибки корректности."), Path(directory))
+        with tempfile.TemporaryDirectory() as directory:
+            stage(RAW, VALID.replace("What changed.", "Исправлены звуковые баги плеера."), Path(directory))
+
     def test_staging_rejects_empty_and_placeholder_role_analysis(self):
         for original in ('What happened. Use: read the release.',
                          'What changed. Use: evaluate it.',

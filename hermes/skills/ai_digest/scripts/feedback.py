@@ -7,17 +7,20 @@ import argparse
 import secrets
 from datetime import datetime, timezone
 import hashlib
+from http.client import HTTPException
 import importlib.util
 import json
 import math
 import os
 from pathlib import Path
 import re
+import socket
 import sqlite3
 import stat
 import time
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 GET_CARD_SQL = "SELECT * FROM cards WHERE card_id=?"
@@ -28,6 +31,14 @@ _RUN_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{8}")
 
 class DeliveryError(RuntimeError):
     """Delivery failure with a safe, locally constructed diagnostic."""
+
+
+class TelegramTransportError(DeliveryError):
+    """The connection failed and Telegram may have accepted the message."""
+
+
+class TelegramConnectError(TelegramTransportError):
+    """DNS lookup or connection refusal prevented the request from being sent."""
 
 
 def delivery_error_detail(error: Exception) -> str:
@@ -147,6 +158,11 @@ class FeedbackStore:
             db.execute("UPDATE cards SET message_id=?, status='sent', sent_at=? WHERE card_id=?",
                        (message_id, _utc_now(), card_id))
 
+    def release_unsent_card(self, card_id: str) -> None:
+        with self._connect() as db:
+            db.execute("DELETE FROM cards WHERE card_id=? AND status='pending' AND message_id IS NULL",
+                       (card_id,))
+
     def card_for_message(self, chat_id: str, message_id: int) -> dict | None:
         with self._connect() as db:
             row = db.execute("SELECT * FROM cards WHERE chat_id=? AND message_id=?",
@@ -246,11 +262,17 @@ def preference_bonus(item: dict, history: list[dict]) -> float:
     return max(-12.0, min(12.0, 12.0 * total / weight_sum))
 
 
+def _is_digest_job(job: dict) -> bool:
+    skills = job.get("skills") or []
+    return job.get("skill") == "ai_digest" or (
+        skills == "ai_digest" if isinstance(skills, str) else "ai_digest" in skills)
+
+
 def extract_cards_marker(content: str, job: dict, state_dir: Path) -> tuple[str, Path | None]:
     """Remove internal marker from delivery; accept only a direct raw file in state."""
     matches = list(_MARKER.finditer(content))
     clean = _MARKER.sub("", content).strip()
-    is_valid_match = len(matches) == 1 and "ai_digest" in ([job.get("skill")] + (job.get("skills") or []))
+    is_valid_match = len(matches) == 1 and _is_digest_job(job)
     if not is_valid_match:
         return clean, None
     candidate = Path(matches[0].group(1).strip())
@@ -272,15 +294,81 @@ def extract_cards_marker(content: str, job: dict, state_dir: Path) -> tuple[str,
         else:
             noun = "новостей"
         clean = f"Собрано {count} {noun}. Оцените каждую Telegram-карточку от 1 до 3."
+        selection = raw.get("selection") or {}
+        if selection:
+            methods = {"semantic": "отбор по вашим оценкам применён",
+                       "fallback": "семантический отбор недоступен, использован обычный рейтинг",
+                       "no_ratings": "пока нет оценок 1 или 3",
+                       "history_unavailable": "история оценок недоступна",
+                       "no_owner": "история оценок не использована: владелец не определён однозначно"}
+            primary = sum(bool(item.get("primary_source")) for item in items)
+            clean += f" Из приоритетных первоисточников — {primary}."
+            method = methods.get(selection.get("method"))
+            if method:
+                clean += " " + method.capitalize() + "."
+        stats = raw.get("source_stats") or {}
+        impaired = sum(bool(source.get("unresponsive_engines")) for source in stats.values())
+        if impaired:
+            clean += f" Поиск X работал с ограничениями для {impaired} из {len(stats)} аккаунтов."
+        next_run = _next_run_warsaw(job)
+        if next_run:
+            clean += f" Следующий запуск — {next_run} (Europe/Warsaw)."
+        if "request_report" in raw:
+            clean += "\n\n" + _request_summary(raw["request_report"])
     return clean, candidate.resolve()
+
+
+def _request_summary(report: dict) -> str:
+    sites = report["by_host"]
+    ok = sum(counts["ok"] for counts in sites.values())
+    failed = sum(counts["failed"] for counts in sites.values())
+    lines = ["Отчёт о сборе",
+             f"Ссылок на материалы рассмотрено: {report['candidate_links']}, в анализе выпуска: {report['selected_links']}.",
+             f"Уникальных адресов запрошено: {report['requested_urls']}.",
+             f"Запросов: {ok + failed}, успешных: {ok}, неуспешных: {failed}."]
+    if sites:
+        lines.append("По сайтам (успешные / неуспешные):")
+        for host, counts in sorted(sites.items(), key=lambda row: (-row[1]["failed"], row[0])):
+            label = "SearXNG (127.0.0.1)" if host == "127.0.0.1" else host
+            lines.append(f"{label} — {counts['ok']} / {counts['failed']}")
+    return "\n".join(lines)
+
+
+def _next_run_warsaw(job: dict) -> str | None:
+    value = job.get("next_run_at")
+    if not job.get("enabled", True) or not isinstance(value, str):
+        return None
+    try:
+        instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if instant.tzinfo and instant > datetime.now(timezone.utc):
+            return instant.astimezone(ZoneInfo("Europe/Warsaw")).strftime("%Y-%m-%d %H:%M")
+    except (ValueError, ZoneInfoNotFoundError):
+        return None
+    return None
+
+
+def _excerpt(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    # Look ahead one character so the punctuation must end a real sentence.
+    sentences = list(re.finditer(r'[.!?…][»”")]*(?=\s)', text[:limit + 1]))
+    if sentences:
+        return text[:sentences[-1].end()]
+    prefix, _, _ = text[:limit].rpartition(" ")
+    return (prefix or text[:limit - 1]) + "…"
 
 
 def _card_text(item: dict, index: int, total: int, analysis: str = "") -> str:
     category = item.get("subcategory") or item.get("category") or "AI/IT"
-    description = re.sub(r"\s+", " ", analysis).strip()[:650]
-    if (_finalizer().is_empty_analysis(description) or "Анализ недоступен" in description
+    if item.get("primary_source"):
+        category += " · " + item["primary_source"]
+    description = _excerpt(analysis, 650)
+    finalizer = _finalizer()
+    if (finalizer.is_empty_analysis(description) or finalizer.language_issue(analysis, item)
+            or "Анализ недоступен" in description
             or not re.search(r"[А-Яа-яЁё]", description)):
-        evidence = re.sub(r"\s+", " ", item.get("evidence") or "").strip()[:550]
+        evidence = _excerpt(item.get("evidence") or "", 550)
         if not evidence:
             raise ValueError(f"source description unavailable for item {index}")
         scope = {"abstract": "аннотации", "repository_readme": "README проекта",
@@ -308,8 +396,16 @@ def telegram_send(token: str, method: str, payload: dict, *, timeout: int = 15) 
                 time.sleep(_telegram_retry_delay(exc))
                 continue
             _raise_telegram_http_error(exc, method)
-        except (URLError, TimeoutError) as exc:
-            raise DeliveryError(f"Telegram {method} failed ({type(exc).__name__})") from None
+        except (OSError, HTTPException) as exc:
+            cause = exc.reason if isinstance(exc, URLError) else None
+            error_type = type(cause if isinstance(cause, OSError) else exc).__name__
+            detail = f"Telegram {method} failed ({error_type})"
+            if isinstance(cause, (socket.gaierror, ConnectionRefusedError)):
+                if attempt == 0:
+                    time.sleep(1)
+                    continue
+                raise TelegramConnectError(detail) from None
+            raise TelegramTransportError(detail) from None
     if not result.get("ok"):
         raise DeliveryError(f"Telegram {method} returned an error{_telegram_error_reason(result)}")
     return result["result"]
@@ -343,7 +439,7 @@ def _stage_cards(finalizer, raw: dict, items: list[dict], state_dir: Path,
         draft = (finalizer._validate_state_path(draft_path, Path(state_dir)).read_text(encoding="utf-8")
                  if draft_path.is_file() else "")
         try:
-            finalizer._validate_report(raw, draft, items)
+            finalizer._validate_report(raw, draft, items, check_language=True)
         except ValueError:
             draft = finalizer.complete_missing_analysis(raw, draft)
         try:
@@ -382,20 +478,32 @@ def deliver_cards(raw_path: Path, state_dir: Path, target: dict, owner_id: str, 
     store = FeedbackStore(Path(state_dir) / "feedback.db")
     card_texts = _card_texts(staged_path, items)
     count = 0
+    attempted = False
+    failures = []
     for index, item in enumerate(items):
         card_id, fresh = store.reserve_card(run_id, item, target["chat_id"],
                                             target.get("thread_id") or "", owner_id, index)
         if not fresh:
             existing = store.card(card_id)
             if not existing or existing["status"] != "sent" or existing["message_id"] is None:
-                raise DeliveryError("digest card delivery unconfirmed; refusing duplicate send")
+                failures.append(f"#{index + 1} unconfirmed")
             continue
-        if count:
+        if attempted:
             time.sleep(1)
-        message_id = send(target["chat_id"], target.get("thread_id"),
-                          card_texts[index], _keyboard(card_id))
+        attempted = True
+        try:
+            message_id = send(target["chat_id"], target.get("thread_id"),
+                              card_texts[index], _keyboard(card_id))
+        except TelegramTransportError as exc:
+            if isinstance(exc, TelegramConnectError):
+                store.release_unsent_card(card_id)
+            failures.append(f"#{index + 1} {exc}")
+            continue
         store.mark_sent(card_id, int(message_id))
         count += 1
+    if failures:
+        raise DeliveryError(f"{len(items) - len(failures)}/{len(items)} digest cards confirmed "
+                            f"({', '.join(failures)})")
     return count
 
 
@@ -453,16 +561,63 @@ def owner_for_digest_jobs(jobs_path: Path) -> str | None:
         jobs = json.loads(jobs_path.read_text(encoding="utf-8")).get("jobs", [])
     except (OSError, ValueError, AttributeError):
         return None
-    owners = {str(job.get("origin", {}).get("user_id")) for job in jobs
-              if isinstance(job, dict) and "ai_digest" in ([job.get("skill")] + (job.get("skills") or []))
-              and job.get("enabled", True)
-              and isinstance(job.get("origin"), dict) and job["origin"].get("user_id")}
+    owners = set()
+    for job in jobs:
+        if not isinstance(job, dict) or not job.get("enabled", True) or not _is_digest_job(job):
+            continue
+        origin = job.get("origin")
+        if not isinstance(origin, dict) or not origin.get("user_id"):
+            return None
+        owners.add(str(origin["user_id"]))
     return next(iter(owners)) if len(owners) == 1 else None
+
+
+def compare_run(raw_path: Path, state_dir: Path, owner: str) -> dict:
+    """Replay the archived candidates with examples known before that run."""
+    from selection import select_daily
+
+    raw = _finalizer()._read_raw(raw_path, state_dir)
+    if raw.get("mode") != "daily" or not _RUN_ID.fullmatch(str(raw.get("run_id", ""))):
+        raise ValueError("expected an archived daily digest")
+    stories = raw["items"]
+    since = datetime.fromisoformat(raw["generated_at"].replace("Z", "+00:00")).isoformat()
+    db_path = state_dir / "feedback.db"
+    if db_path.is_symlink() or not db_path.is_file() or db_path.stat().st_uid != os.getuid():
+        raise ValueError("feedback database must be an owner-controlled regular file")
+    db = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        db.row_factory = sqlite3.Row
+        # Final per-card votes preserve what was actually known at the cutoff;
+        # the mutable latest rating for a URL can come from a later digest.
+        history = db.execute("""SELECT c.item_id,c.title,c.evidence,v.score,MAX(v.updated_at) AS voted
+            FROM cards c JOIN card_votes v ON c.card_id=v.card_id
+            WHERE c.owner_id=? AND v.updated_at<? AND c.run_id<>?
+            GROUP BY c.item_id ORDER BY voted DESC LIMIT 300""", (owner, since, raw["run_id"])).fetchall()
+        votes = dict(db.execute("""SELECT c.url,v.score FROM cards c JOIN card_votes v
+            ON c.card_id=v.card_id WHERE c.owner_id=? AND c.run_id=?""", (owner, raw["run_id"])))
+    finally:
+        db.close()
+    if not votes:
+        raise ValueError("no votes by this owner for the archived run")
+    baseline = raw.get("selection", {}).get("baseline_urls", [i["url"] for i in stories])
+    # Historical raw files contain the published set only. Unshown items have no labels.
+    proposed, method = select_daily(stories, len(stories), [dict(row) for row in history])
+    def order_quality(urls):
+        scores = [votes[url] for url in urls if url in votes]
+        pairs = [a > b for index, a in enumerate(scores) for b in scores[index + 1:]
+                 if {a, b} == {1, 3}]
+        return {"rated": len(scores), "pairs_3_vs_1": len(pairs), "correct_order": sum(pairs)}
+    overlap = set(baseline).intersection(i["url"] for i in proposed)
+    return {"run_id": raw["run_id"], "candidates": len(stories), "method": method,
+            "prior_ratings": len(history), "baseline": order_quality([url for url in baseline if url in overlap]),
+            "replay": order_quality([i["url"] for i in proposed if i["url"] in overlap])}
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stats", action="store_true", required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--stats", action="store_true")
+    action.add_argument("--compare-run", type=Path, help="Compare ordering of a previously rated daily run")
     parser.add_argument("--user-id")
     args = parser.parse_args(argv)
     home = Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
@@ -471,7 +626,15 @@ def main(argv: list[str] | None = None) -> int:
     if not owner:
         print(json.dumps({"error": "digest owner is ambiguous"}))
         return 2
-    print(json.dumps(FeedbackStore(state / "feedback.db").stats(owner), ensure_ascii=False))
+    if args.compare_run:
+        try:
+            report = compare_run(args.compare_run, state, owner)
+        except (ValueError, OSError, sqlite3.Error) as error:
+            print(json.dumps({"error": str(error)}, ensure_ascii=False))
+            return 2
+    else:
+        report = FeedbackStore(state / "feedback.db").stats(owner)
+    print(json.dumps(report, ensure_ascii=False))
     return 0
 
 
