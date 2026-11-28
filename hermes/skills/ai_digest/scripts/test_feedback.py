@@ -677,5 +677,94 @@ Other planning.
                                                self.state, self.RUN_ID), staged)
 
 
+class FeedbackMissingCoverageTests(unittest.TestCase):
+    """Close the remaining branches of code added by PR #105."""
+    RUN_ID = "20260925-090000-abcdef12"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.state = Path(self.temp.name)
+        self.item = {"title": "T", "url": "https://example.org/t",
+                     "source_ids": ["s"], "category": "c", "evidence": "e"}
+
+    def test_report_describes_selection_method_and_primary_sources(self):
+        from feedback import extract_cards_marker
+        raw = {"run_id": self.RUN_ID, "items": [
+            dict(self.item, primary_source="@thsottiaux"),
+            dict(self.item, url="https://example.org/other")],
+               "selection": {"method": "semantic"},
+               "request_report": {"candidate_links": 1, "selected_links": 1,
+                                  "requested_urls": 1, "by_host": {}}}
+        raw_path = self.state / f"raw-{self.RUN_ID}.json"
+        raw_path.write_text(json.dumps(raw))
+        job = {"skill": "ai_digest", "next_run_at": "2099-11-28T07:00:00+00:00"}
+        clean, _ = extract_cards_marker(f"NEWS_CARDS:{raw_path}", job, self.state)
+        self.assertIn("Отбор по вашим оценкам применён", clean)
+        self.assertIn("Из приоритетных первоисточников — 1.", clean)
+
+    def test_report_skips_unknown_selection_method(self):
+        from feedback import extract_cards_marker
+        raw = {"run_id": self.RUN_ID, "items": [self.item],
+               "selection": {"method": "weird"}}
+        raw_path = self.state / f"raw-{self.RUN_ID}.json"
+        raw_path.write_text(json.dumps(raw))
+        job = {"skill": "ai_digest", "next_run_at": "2099-11-28T07:00:00+00:00"}
+        clean, _ = extract_cards_marker(f"NEWS_CARDS:{raw_path}", job, self.state)
+        self.assertNotIn("weird", clean)
+
+    def test_next_run_warsaw_ignores_unparseable_time(self):
+        from feedback import _next_run_warsaw
+        self.assertIsNone(_next_run_warsaw({"next_run_at": "not-a-date"}))
+
+    def test_card_includes_primary_source(self):
+        from feedback import _card_text
+        card = _card_text(dict(self.item, primary_source="@thsottiaux"), 1, 1,
+                          "Анализ доступен")
+        self.assertIn(" · @thsottiaux", card)
+
+    def test_compare_run_rejects_non_daily_archive(self):
+        from feedback import compare_run
+        raw = {"mode": "weekly", "run_id": self.RUN_ID,
+               "generated_at": "2026-09-28T09:00:00Z", "items": []}
+        path = self.state / f"raw-{self.RUN_ID}.json"
+        path.write_text(json.dumps(raw))
+        with self.assertRaisesRegex(ValueError, "expected an archived daily digest"):
+            compare_run(path, self.state, "9")
+
+    def test_compare_run_requires_owner_regular_database(self):
+        from feedback import compare_run
+        raw = {"mode": "daily", "run_id": self.RUN_ID,
+               "generated_at": "2026-09-28T09:00:00Z", "items": []}
+        path = self.state / f"raw-{self.RUN_ID}.json"
+        path.write_text(json.dumps(raw))
+        db = self.state / "feedback.db"
+        db.symlink_to(self.state / "other.db")
+        with self.assertRaisesRegex(ValueError, "owner-controlled regular file"):
+            compare_run(path, self.state, "9")
+
+    def test_compare_run_requires_votes_by_owner(self):
+        from feedback import compare_run
+        raw = {"mode": "daily", "run_id": self.RUN_ID,
+               "generated_at": "2026-09-28T09:00:00Z", "items": [self.item]}
+        path = self.state / f"raw-{self.RUN_ID}.json"
+        path.write_text(json.dumps(raw))
+        store = FeedbackStore(self.state / "feedback.db")
+        card, _ = store.reserve_card(self.RUN_ID, self.item, "chat", "", "9")
+        store.mark_sent(card, 1)
+        with self.assertRaisesRegex(ValueError,
+                                    "no votes by this owner for the archived run"):
+            compare_run(path, self.state, "9")
+
+    def test_main_compare_run_reports_error_and_returns_two(self):
+        from feedback import main
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = main(["--compare-run", str(self.state / "missing.json"),
+                         "--user-id", "9"])
+        self.assertEqual(code, 2)
+        self.assertIn("outside state directory", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

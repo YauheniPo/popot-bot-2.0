@@ -11,6 +11,7 @@ from pathlib import Path
 import socket
 import ssl
 import sys
+import tempfile
 import threading
 import unittest
 from unittest.mock import patch, MagicMock
@@ -1757,6 +1758,141 @@ class CollectNewsTests(unittest.TestCase):
         self.assertEqual(len(result["items"]), 1)
         self.assertIn("Reddit comments unavailable: comment fetch failed",
                       result["items"][0]["discussion_issue"])
+
+
+class CollectionMissingCoverageTests(unittest.TestCase):
+    """Close the remaining branches of code added by PR #105."""
+    NOW = datetime(2026, 9, 25, 12, tzinfo=timezone.utc)
+    RUN_ID = "20260925-090000-abcdef12"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.state = Path(self.temp.name)
+
+    def test_request_log_substitutes_invalid_host(self):
+        from collect_news import _RequestLog
+        log = _RequestLog(lambda url, max_bytes, **kwargs: b"data")
+        log("http://[::1", 1000)
+        self.assertEqual(log.by_host, {"(некорректный адрес)": {"ok": 1, "failed": 0}})
+
+    def test_collect_rss_audio_only_modes_categories_items(self):
+        from collect_news import _collect_rss
+        rss = ('<rss version="2.0"><channel><item><title>Show</title>'
+               '<link>https://example.org/1</link>'
+               '<pubDate>Fri, 25 Sep 2026 08:00:00 GMT</pubDate><description>show notes</description>'
+               '<enclosure type="audio/mpeg" url="https://example.org/1.mp3"/></item></channel></rss>')
+        source = {"url": "feed", "audio_only_modes": ["daily"], "audio_only": False}
+        items = _collect_rss(source, "podcast", self.NOW,
+                             lambda *_: rss.encode(), 20, 10000, 1200, 24, [])
+        self.assertEqual(items[0]["category"], "podcast")
+
+    def test_collect_rss_audio_only_without_items_skips_loop(self):
+        from collect_news import _collect_rss
+        source = {"url": "feed", "audio_only_modes": ["daily"], "audio_only": False}
+        items = _collect_rss(source, "podcast", self.NOW,
+                             lambda *_: b"<rss version=\"2.0\"><channel></channel></rss>",
+                             20, 10000, 1200, 24, [])
+        self.assertEqual(items, [])
+
+    def test_x_posts_skips_invalid_result_and_stops_at_limit(self):
+        from collect_news import _x_posts
+        now = self.NOW
+        pid1 = str((int(now.timestamp() * 1000) - 1288834974657) << 22)
+        pid2 = str((int(now.timestamp() * 1000) - 1288834974658) << 22)
+        url1 = "https://x.com/thsottiaux/status/" + pid1
+        url2 = "https://x.com/thsottiaux/status/" + pid2
+        embed = json.dumps({"author_url": "https://x.com/thsottiaux",
+                            "html": "<blockquote><p>Release notes</p></blockquote>"}).encode()
+        stats = {}
+        results = ["plain string", {"url": url1 + "?x=1"}, {"url": url2}, {"url": url1}]
+
+        def fetch(address, size):
+            return embed
+
+        items = _x_posts(results, "thsottiaux", "tibo", now, fetch, 1, 200, 24, stats)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(stats["verified"], 1)
+
+    def test_x_posts_raises_when_post_text_is_missing(self):
+        from collect_news import _x_posts
+        post_id = str((int(self.NOW.timestamp() * 1000) - 1288834974657) << 22)
+        url = "https://x.com/thsottiaux/status/" + post_id
+        embed = json.dumps({"author_url": "https://x.com/thsottiaux",
+                            "html": "<p></p>"}).encode()
+        stats = {}
+
+        def fetch(address, size):
+            return embed
+
+        _x_posts([{"url": url}], "thsottiaux", "tibo", self.NOW, fetch, 1, 200, 24, stats)
+        self.assertEqual(stats["unverified"], 1)
+
+    def test_searxng_x_account_without_items_records_empty_issue(self):
+        from collect_news import _source
+        source = {"id": "sx", "type": "searxng", "query": "Codex",
+                  "x_account": "thsottiaux", "max_items": 1, "modes": ["daily"]}
+        stats = {}
+        issues = []
+
+        def fetch(address, size):
+            return json.dumps({"results": []}).encode()
+
+        with patch("collect_news._public_url"), \
+                patch.dict("os.environ", AI_DIGEST_SEARCH_URL="https://search.test"):
+            items, new_issues = _source(source, stats, self.NOW, fetch)
+        self.assertEqual(items, [])
+        self.assertEqual([issue["kind"] for issue in new_issues], ["empty"])
+
+    def test_collect_covers_audio_only_primary_source_and_source_stats(self):
+        from collect_news import collect
+        atom = ('<rss version="2.0"><channel><item><title>Item</title>'
+                '<link>https://example.org/i</link>'
+                '<pubDate>Fri, 25 Sep 2026 08:00:00 GMT</pubDate><description>s</description>'
+                '<enclosure type="audio/mpeg" url="https://example.org/a.mp3"/></item></channel></rss>')
+        cfg = {"version": 1, "defaults": {"max_items": 5, "window_hours": 24},
+               "sources": [
+                   {"id": "rss-a", "type": "rss", "url": "https://example.org/feed",
+                    "audio_only_modes": ["daily"], "primary_source": "Acme", "modes": ["daily"]},
+                   {"id": "sx", "type": "searxng", "query": "q", "x_account": "sxacct",
+                    "modes": ["daily"]},
+               ]}
+
+        def fetch(url, max_bytes, **kwargs):
+            if "search" in url:
+                return json.dumps({"results": []}).encode()
+            return atom.encode()
+
+        with patch("collect_news._public_url"), \
+                patch.dict("os.environ", AI_DIGEST_SEARCH_URL="https://search.test"):
+            result = collect(cfg, now=self.NOW, fetch=fetch)
+        self.assertTrue(any(item.get("primary_source") == "Acme" for item in result["items"]))
+        self.assertEqual(result["source_stats"]["sx"]["selected"], 0)
+
+    def test_collect_main_marks_no_owner_when_owner_is_ambiguous(self):
+        from collect_news import main
+        sources = self.state / "sources.json"
+        sources.write_text(json.dumps({"version": 1,
+                                       "defaults": {"max_items": 5, "window_hours": 24},
+                                       "sources": [{"id": "rss-a", "type": "rss",
+                                                    "url": "https://example.org/feed",
+                                                    "primary_source": "Acme", "modes": ["daily"]}]}))
+        state = self.state / "state"
+        state.mkdir()
+        atom = ('<rss version="2.0"><channel><item><title>Item</title>'
+                '<link>https://example.org/i</link>'
+                '<pubDate>Fri, 25 Sep 2026 08:00:00 GMT</pubDate><description>s</description>'
+                '<enclosure type="audio/mpeg" url="https://example.org/a.mp3"/></item></channel></rss>')
+
+        def fetch(url, max_bytes, **kwargs):
+            return atom.encode()
+
+        with patch("collect_news.http_fetch", fetch), \
+                patch("feedback.owner_for_digest_jobs", lambda path: None):
+            main(["--sources", str(sources), "--state-dir", str(state),
+                  "--run-id", self.RUN_ID])
+        raw = json.loads((state / f"raw-{self.RUN_ID}.json").read_text())
+        self.assertEqual(raw["selection"]["method"], "no_owner")
 
 
 if __name__ == "__main__":
