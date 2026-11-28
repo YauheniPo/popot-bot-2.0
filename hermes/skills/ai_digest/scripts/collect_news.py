@@ -893,7 +893,7 @@ def _collect_curated_readme(source: dict, source_id: str, now: datetime, fetch,
 
 
 X_STATUS = re.compile(
-    r"https?://(?:www\.)?(?:x|twitter)\.com/([a-z0-9_]+)/status/([0-9]{16,19})/?(?:[?#].*)?", re.I)
+    r"https?://(?:www\.)?(?:x|twitter)\.com/([a-z0-9_]+)/status/(\d{16,19})/?(?:[?#].*)?", re.I)
 
 
 def _story_url(url):
@@ -913,37 +913,43 @@ def _x_posts(results, account, source_id, now, fetch, limit, max_chars, window, 
         post_id = match[2]
         if post_id in posts:
             continue
-        published = datetime.fromtimestamp(((int(post_id) >> 22) + 1288834974657) / 1000, timezone.utc)
-        posts[post_id] = published
+        posts[post_id] = datetime.fromtimestamp(
+            ((int(post_id) >> 22) + 1288834974657) / 1000, timezone.utc)
     stats["matching"] = len(posts)
     fresh = [key for key in posts if now - timedelta(hours=window) <= posts[key] <= now]
     stats["stale"] = len(posts) - len(fresh)
     items = []
-    # A deleted post or wrong author should not hide the next valid result.
     for key in sorted(fresh, key=int, reverse=True)[:2 * limit]:
         if len(items) == limit:
             break
-        url = f"https://x.com/{account}/status/{key}"
-        endpoint = "https://publish.twitter.com/oembed?" + urlencode({"url": url, "omit_script": "true"})
-        try:
-            embed = _json(fetch, endpoint, 100_000)
-            author = embed.get("author_url", "") if isinstance(embed, dict) else ""
-            if not isinstance(author, str) or not re.fullmatch(
-                    rf"https://(?:www\.)?(?:x|twitter)\.com/{re.escape(account)}/?", author, re.I):
-                raise ValueError("account not confirmed")
-            paragraph = re.search(r"<p\b[^>]*>(.*?)</p>", embed.get("html") or "", re.I | re.S)
-            body = plain(paragraph[1]) if paragraph else ""
-            if not body:
-                raise ValueError("missing post text")
-        except (OSError, ValueError, TypeError, http.client.HTTPException):
-            stats["unverified"] += 1
-            continue
-        item = _item(body.splitlines()[0][:160], url, posts[key], body, source_id, now, window, max_chars)
-        item.update(primary_source="@" + account, evidence_kind="x_post")
-        items.append(item)
+        item = _fetch_x_post(account, key, posts[key], now, fetch, max_chars,
+                             source_id, window, stats)
+        if item is not None:
+            items.append(item)
     stats["verified"] = len(items)
     stats["unchecked"] = len(fresh) - len(items) - stats["unverified"]
     return items
+
+
+def _fetch_x_post(account, key, published, now, fetch, max_chars, source_id, window, stats):
+    url = f"https://x.com/{account}/status/{key}"
+    endpoint = "https://publish.twitter.com/oembed?" + urlencode({"url": url, "omit_script": "true"})
+    try:
+        embed = _json(fetch, endpoint, 100_000)
+        author = embed.get("author_url", "") if isinstance(embed, dict) else ""
+        if not isinstance(author, str) or not re.fullmatch(
+                rf"https://(?:www\.)?(?:x|twitter)\.com/{re.escape(account)}/?", author, re.I):
+            raise ValueError("account not confirmed")
+        paragraph = re.search(r"<p\b[^>]*>(.*?)</p>", embed.get("html") or "", re.I | re.S)
+        body = plain(paragraph[1]) if paragraph else ""
+        if not body:
+            raise ValueError("missing post text")
+    except (OSError, ValueError, TypeError, http.client.HTTPException):
+        stats["unverified"] += 1
+        return None
+    item = _item(body.splitlines()[0][:160], url, published, body, source_id, now, window, max_chars)
+    item.update(primary_source="@" + account, evidence_kind="x_post")
+    return item
 
 
 def _collect_searxng(source: dict, source_id: str, now: datetime, fetch, limit: int, max_bytes: int, max_chars: int, window: int, issues: list[dict], stats=None) -> list[dict]:
@@ -963,14 +969,8 @@ def _collect_searxng(source: dict, source_id: str, now: datetime, fetch, limit: 
         response = _json(fetch, url, max_bytes)
     results = response.get("results", [])
     if source.get("x_account"):
-        stats = stats if stats is not None else {}
-        stats["unresponsive_engines"] = len(response.get("unresponsive_engines") or [])
-        items = _x_posts(results, source["x_account"], source_id, now, fetch, limit, max_chars, window, stats)
-        if not items or stats["unverified"] or stats["unresponsive_engines"]:
-            degraded = stats["unverified"] or stats["unresponsive_engines"]
-            issues.append({"id": source_id, "kind": "degraded" if degraded else "empty",
-                           "reason": ", ".join(f"{key}={value}" for key, value in stats.items())})
-        return items
+        return _collect_searxng_x_posts(source, source_id, now, fetch, limit, max_chars, window,
+                                        response, results, stats, issues)
     for result in results[:limit]:
         item = _item(result.get("title", ""), result.get("url", ""),
                      _date(result.get("publishedDate") or result.get("published_at")),
@@ -978,6 +978,19 @@ def _collect_searxng(source: dict, source_id: str, now: datetime, fetch, limit: 
         if item:
             item["full_text_available"] = False
             items.append(item)
+    return items
+
+
+def _collect_searxng_x_posts(source, source_id, now, fetch, limit, max_chars, window,
+                             response, results, stats, issues):
+    stats = stats if stats is not None else {}
+    stats["unresponsive_engines"] = len(response.get("unresponsive_engines") or [])
+    items = _x_posts(results, source["x_account"], source_id, now, fetch, limit, max_chars,
+                     window, stats)
+    if not items or stats["unverified"] or stats["unresponsive_engines"]:
+        degraded = stats["unverified"] or stats["unresponsive_engines"]
+        issues.append({"id": source_id, "kind": "degraded" if degraded else "empty",
+                       "reason": ", ".join(f"{key}={value}" for key, value in stats.items())})
     return items
 
 

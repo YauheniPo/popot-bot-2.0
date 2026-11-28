@@ -38,8 +38,10 @@ class FinalizeDigestTests(unittest.TestCase):
         raw = {**RAW, "items": [item]}
         for text, diagnostic in (("Данные из公開ых таблиц.", "mixed"), ("Описаны звуковые баги.", "soundness")):
             with self.subTest(text=text), tempfile.TemporaryDirectory() as directory:
+                replaced = VALID.replace("What changed.", text)
+                path = Path(directory)
                 with self.assertRaisesRegex(ValueError, diagnostic):
-                    stage(raw, VALID.replace("What changed.", text), Path(directory))
+                    stage(raw, replaced, path)
         with tempfile.TemporaryDirectory() as directory:
             stage(raw, VALID.replace("What changed.", "Данные «公開» из таблиц. Ошибки корректности."), Path(directory))
         with tempfile.TemporaryDirectory() as directory:

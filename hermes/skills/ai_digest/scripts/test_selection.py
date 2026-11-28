@@ -97,14 +97,16 @@ class ModelAnswerTests(unittest.TestCase):
 
     def test_free_openrouter_route_required(self):
         sys.modules["agent.auxiliary_client"].resolve_provider_client = MagicMock()
+        route = self._route("openrouter", "paid-model")
         with self.assertRaisesRegex(ValueError, "free OpenRouter route required"):
-            _model_answer(self._route("openrouter", "paid-model"), PAYLOAD)
+            _model_answer(route, PAYLOAD)
 
     def test_unavailable_route_raises_connection_error(self):
         resolve = MagicMock(return_value=(None, None))
         sys.modules["agent.auxiliary_client"].resolve_provider_client = resolve
+        route = self._route("openrouter", "x:free")
         with self.assertRaisesRegex(ConnectionError, "Hermes route unavailable"):
-            _model_answer(self._route("openrouter", "x:free"), PAYLOAD)
+            _model_answer(route, PAYLOAD)
 
     def test_client_without_with_options_skips_retry_setting(self):
         calls = []

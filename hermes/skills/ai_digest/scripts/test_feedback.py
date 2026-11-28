@@ -765,6 +765,22 @@ class FeedbackMissingCoverageTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("outside state directory", buf.getvalue())
 
+    def test_complete_if_ready_skips_finalize_when_report_already_exists(self):
+        from feedback import FeedbackStore, complete_if_ready
+        self.store = FeedbackStore(self.state / "feedback.db")
+        card_id, _ = self.store.reserve_card(self.RUN_ID, self.item, "-1001", "42", "9", 0)
+        self.store.mark_sent(card_id, 1)
+        with patch("feedback._utc_now", return_value="2026-09-28T12:00:00+00:00"):
+            self.store.rate(card_id, "-1001", 1, "9", 3)
+        raw_path = self.state / f"raw-{self.RUN_ID}.json"
+        raw_path.write_text(json.dumps({"run_id": self.RUN_ID, "items": [self.item]}))
+        output = self.state / "output"
+        output.mkdir()
+        expected = output / f"digest-{self.RUN_ID}.md"
+        expected.write_text("already finalized\n", encoding="utf-8")
+        report = complete_if_ready(self.store, card_id, self.state, output)
+        self.assertEqual(report, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

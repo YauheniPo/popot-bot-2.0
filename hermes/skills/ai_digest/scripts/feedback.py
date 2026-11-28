@@ -28,6 +28,8 @@ _MARKER = re.compile(r"^NEWS_CARDS:(.+)$", re.M)
 _WORDS = re.compile(r"[\w]{3,}", re.UNICODE)
 _RUN_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{8}")
 
+FEEDBACK_DB = "feedback.db"
+
 
 class DeliveryError(RuntimeError):
     """Delivery failure with a safe, locally constructed diagnostic."""
@@ -286,36 +288,43 @@ def extract_cards_marker(content: str, job: dict, state_dir: Path) -> tuple[str,
         return clean, candidate.resolve()
     items = raw.get("items")
     if isinstance(items, list) and 1 <= len(items) <= 20:
-        count = len(items)
-        if count == 1:
-            noun = "новость"
-        elif count <= 4:
-            noun = "новости"
-        else:
-            noun = "новостей"
-        clean = f"Собрано {count} {noun}. Оцените каждую Telegram-карточку от 1 до 3."
-        selection = raw.get("selection") or {}
-        if selection:
-            methods = {"semantic": "отбор по вашим оценкам применён",
-                       "fallback": "семантический отбор недоступен, использован обычный рейтинг",
-                       "no_ratings": "пока нет оценок 1 или 3",
-                       "history_unavailable": "история оценок недоступна",
-                       "no_owner": "история оценок не использована: владелец не определён однозначно"}
-            primary = sum(bool(item.get("primary_source")) for item in items)
-            clean += f" Из приоритетных первоисточников — {primary}."
-            method = methods.get(selection.get("method"))
-            if method:
-                clean += " " + method.capitalize() + "."
-        stats = raw.get("source_stats") or {}
-        impaired = sum(bool(source.get("unresponsive_engines")) for source in stats.values())
-        if impaired:
-            clean += f" Поиск X работал с ограничениями для {impaired} из {len(stats)} аккаунтов."
-        next_run = _next_run_warsaw(job)
-        if next_run:
-            clean += f" Следующий запуск — {next_run} (Europe/Warsaw)."
-        if "request_report" in raw:
-            clean += "\n\n" + _request_summary(raw["request_report"])
+        clean = _digest_summary(items, raw, job)
     return clean, candidate.resolve()
+
+
+def _digest_summary(items: list[dict], raw: dict, job: dict) -> str:
+    count = len(items)
+    if count == 1:
+        noun = "новость"
+    elif count <= 4:
+        noun = "новости"
+    else:
+        noun = "новостей"
+    clean = f"Собрано {count} {noun}. Оцените каждую Telegram-карточку от 1 до 3."
+    selection = raw.get("selection") or {}
+    if selection:
+        methods = {
+            "semantic": "отбор по вашим оценкам применён",
+            "fallback": "семантический отбор недоступен, использован обычный рейтинг",
+            "no_ratings": "пока нет оценок 1 или 3",
+            "history_unavailable": "история оценок недоступна",
+            "no_owner": "история оценок не использована: владелец не определён однозначно",
+        }
+        primary = sum(bool(item.get("primary_source")) for item in items)
+        clean += f" Из приоритетных первоисточников — {primary}."
+        method = methods.get(selection.get("method"))
+        if method:
+            clean += " " + method.capitalize() + "."
+    stats = raw.get("source_stats") or {}
+    impaired = sum(bool(source.get("unresponsive_engines")) for source in stats.values())
+    if impaired:
+        clean += f" Поиск X работал с ограничениями для {impaired} из {len(stats)} аккаунтов."
+    next_run = _next_run_warsaw(job)
+    if next_run:
+        clean += f" Следующий запуск — {next_run} (Europe/Warsaw)."
+    if "request_report" in raw:
+        clean += "\n\n" + _request_summary(raw["request_report"])
+    return clean
 
 
 def _request_summary(report: dict) -> str:
@@ -386,29 +395,35 @@ def telegram_send(token: str, method: str, payload: dict, *, timeout: int = 15) 
     request = Request(f"https://api.telegram.org/bot{token}/{method}",
                       data=json.dumps(payload).encode("utf-8"),
                       headers={"Content-Type": "application/json"}, method="POST")
-    for attempt in range(2):
+    result = None
+    attempt = 0
+    while attempt < 2 and result is None:
         try:
             with urlopen(request, timeout=timeout) as response:
                 result = json.load(response)
-            break
         except HTTPError as exc:
             if exc.code == 429 and attempt == 0:
                 time.sleep(_telegram_retry_delay(exc))
-                continue
-            _raise_telegram_http_error(exc, method)
+            else:
+                _raise_telegram_http_error(exc, method)
         except (OSError, HTTPException) as exc:
-            cause = exc.reason if isinstance(exc, URLError) else None
-            error_type = type(cause if isinstance(cause, OSError) else exc).__name__
-            detail = f"Telegram {method} failed ({error_type})"
-            if isinstance(cause, (socket.gaierror, ConnectionRefusedError)):
-                if attempt == 0:
-                    time.sleep(1)
-                    continue
-                raise TelegramConnectError(detail) from None
-            raise TelegramTransportError(detail) from None
+            _handle_telegram_transport_error(exc, attempt, method)
+        attempt += 1
     if not result.get("ok"):
         raise DeliveryError(f"Telegram {method} returned an error{_telegram_error_reason(result)}")
     return result["result"]
+
+
+def _handle_telegram_transport_error(exc, attempt, method):
+    cause = exc.reason if isinstance(exc, URLError) else None
+    error_type = type(cause if isinstance(cause, OSError) else exc).__name__
+    detail = f"Telegram {method} failed ({error_type})"
+    if isinstance(cause, (socket.gaierror, ConnectionRefusedError)):
+        if attempt == 0:
+            time.sleep(1)
+            return
+        raise TelegramConnectError(detail) from None
+    raise TelegramTransportError(detail) from None
 
 
 def _telegram_retry_delay(error) -> int:
@@ -475,7 +490,7 @@ def deliver_cards(raw_path: Path, state_dir: Path, target: dict, owner_id: str, 
     if not isinstance(items, list) or not items or len(items) > 20:
         raise ValueError("invalid digest card count")
     staged_path = _stage_cards(finalizer, raw, items, Path(state_dir), run_id)
-    store = FeedbackStore(Path(state_dir) / "feedback.db")
+    store = FeedbackStore(Path(state_dir) / FEEDBACK_DB)
     card_texts = _card_texts(staged_path, items)
     count = 0
     attempted = False
@@ -491,13 +506,9 @@ def deliver_cards(raw_path: Path, state_dir: Path, target: dict, owner_id: str, 
         if attempted:
             time.sleep(1)
         attempted = True
-        try:
-            message_id = send(target["chat_id"], target.get("thread_id"),
-                              card_texts[index], _keyboard(card_id))
-        except TelegramTransportError as exc:
-            if isinstance(exc, TelegramConnectError):
-                store.release_unsent_card(card_id)
-            failures.append(f"#{index + 1} {exc}")
+        message_id = _attempt_card_send(send, target, card_texts[index], card_id, store,
+                                        failures, index)
+        if message_id is None:
             continue
         store.mark_sent(card_id, int(message_id))
         count += 1
@@ -505,6 +516,16 @@ def deliver_cards(raw_path: Path, state_dir: Path, target: dict, owner_id: str, 
         raise DeliveryError(f"{len(items) - len(failures)}/{len(items)} digest cards confirmed "
                             f"({', '.join(failures)})")
     return count
+
+
+def _attempt_card_send(send, target, text, card_id, store, failures, index):
+    try:
+        return send(target["chat_id"], target.get("thread_id"), text, _keyboard(card_id))
+    except TelegramTransportError as exc:
+        if isinstance(exc, TelegramConnectError):
+            store.release_unsent_card(card_id)
+        failures.append(f"#{index + 1} {exc}")
+        return None
 
 
 def deliver_cards_to_telegram(raw_path: Path, state_dir: Path, target: dict,
@@ -581,7 +602,7 @@ def compare_run(raw_path: Path, state_dir: Path, owner: str) -> dict:
         raise ValueError("expected an archived daily digest")
     stories = raw["items"]
     since = datetime.fromisoformat(raw["generated_at"].replace("Z", "+00:00")).isoformat()
-    db_path = state_dir / "feedback.db"
+    db_path = state_dir / FEEDBACK_DB
     if db_path.is_symlink() or not db_path.is_file() or db_path.stat().st_uid != os.getuid():
         raise ValueError("feedback database must be an owner-controlled regular file")
     db = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
@@ -633,7 +654,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"error": str(error)}, ensure_ascii=False))
             return 2
     else:
-        report = FeedbackStore(state / "feedback.db").stats(owner)
+        report = FeedbackStore(state / FEEDBACK_DB).stats(owner)
     print(json.dumps(report, ensure_ascii=False))
     return 0
 

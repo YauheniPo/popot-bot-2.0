@@ -56,7 +56,9 @@ class CollectNewsTests(unittest.TestCase):
         self.assertEqual(len(set(accounts)), 25)
         self.assertIn("thsottiaux", accounts)
         daily = {s["id"] for s in cfg["sources"] if "daily" in s.get("modes", ["daily"])}
-        self.assertTrue({"claude-code-releases", "huggingface-blog", "codex-releases", "import-ai", "latent-space", "one-useful-thing"} <= daily)
+        self.assertLessEqual(
+            {"claude-code-releases", "huggingface-blog", "codex-releases", "import-ai",
+             "latent-space", "one-useful-thing"}, daily)
 
     def test_verified_x_post_after_invalid_results_survives_undated_search(self):
         from collect_news import _source
@@ -1888,7 +1890,7 @@ class CollectionMissingCoverageTests(unittest.TestCase):
             return atom.encode()
 
         with patch("collect_news.http_fetch", fetch), \
-                patch("feedback.owner_for_digest_jobs", lambda path: None):
+                patch("feedback.owner_for_digest_jobs", return_value=None):
             main(["--sources", str(sources), "--state-dir", str(state),
                   "--run-id", self.RUN_ID])
         raw = json.loads((state / f"raw-{self.RUN_ID}.json").read_text())
