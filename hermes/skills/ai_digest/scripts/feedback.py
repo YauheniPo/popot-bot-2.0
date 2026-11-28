@@ -496,12 +496,8 @@ def deliver_cards(raw_path: Path, state_dir: Path, target: dict, owner_id: str, 
     attempted = False
     failures = []
     for index, item in enumerate(items):
-        card_id, fresh = store.reserve_card(run_id, item, target["chat_id"],
-                                            target.get("thread_id") or "", owner_id, index)
+        card_id, fresh = _reserve_card(store, run_id, item, target, owner_id, index, failures)
         if not fresh:
-            existing = store.card(card_id)
-            if not existing or existing["status"] != "sent" or existing["message_id"] is None:
-                failures.append(f"#{index + 1} unconfirmed")
             continue
         if attempted:
             time.sleep(1)
@@ -516,6 +512,16 @@ def deliver_cards(raw_path: Path, state_dir: Path, target: dict, owner_id: str, 
         raise DeliveryError(f"{len(items) - len(failures)}/{len(items)} digest cards confirmed "
                             f"({', '.join(failures)})")
     return count
+
+
+def _reserve_card(store, run_id, item, target, owner_id, index, failures):
+    card_id, fresh = store.reserve_card(run_id, item, target["chat_id"],
+                                        target.get("thread_id") or "", owner_id, index)
+    if not fresh:
+        existing = store.card(card_id)
+        if not existing or existing["status"] != "sent" or existing["message_id"] is None:
+            failures.append(f"#{index + 1} unconfirmed")
+    return card_id, fresh
 
 
 def _attempt_card_send(send, target, text, card_id, store, failures, index):
