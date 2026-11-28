@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 import socket
 import sys
+from threading import Lock
 import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
@@ -197,6 +198,34 @@ def http_fetch(url: str, max_bytes: int, timeout: int = 12, *, allow_loopback: b
     return data
 
 
+class _RequestLog:
+    """Record one outcome per logical fetch, including retries and article reads."""
+    def __init__(self, fetch):
+        self.fetch = fetch
+        self.supports_loopback_search = getattr(fetch, "supports_loopback_search", False)
+        self.urls = set()
+        self.by_host = {}
+        self.lock = Lock()
+
+    def __call__(self, url, max_bytes, **kwargs):
+        try:
+            host = urlsplit(url).hostname or ""
+        except ValueError:
+            host = ""
+        if not re.fullmatch(r"[\w.:-]+", host):
+            host = "(некорректный адрес)"
+        outcome = "failed"
+        try:
+            data = self.fetch(url, max_bytes, **kwargs)
+            outcome = "ok"
+            return data
+        finally:
+            with self.lock:
+                self.urls.add(url.partition("#")[0])
+                counts = self.by_host.setdefault(host, {"ok": 0, "failed": 0})
+                counts[outcome] += 1
+
+
 def _date(value: str | None) -> datetime | None:
     if not value:
         return None
@@ -224,7 +253,8 @@ def _item(title: str, url: str, published: datetime | None, evidence: str,
 
 
 def parse_rss(data: bytes, source_id: str, now: datetime, window_hours: int,
-              max_items: int, max_summary_chars: int, *, audio_only: bool = False) -> list[dict]:
+              max_items: int, max_summary_chars: int, *, audio_only: bool = False,
+              mark_audio: bool = False) -> list[dict]:
     if data.startswith(b"\x1f\x8b"):
         with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
             data = stream.read(5_242_881)
@@ -234,10 +264,11 @@ def parse_rss(data: bytes, source_id: str, now: datetime, window_hours: int,
     nodes = root.findall("./channel/item") if root.tag != ATOM + "feed" else root.findall(ATOM + "entry")
     result = []
     for node in nodes[:max_items]:
-        if audio_only and not _has_audio_enclosure(node):
+        has_audio = (audio_only or mark_audio) and _has_audio_enclosure(node)
+        if audio_only and not has_audio:
             continue
         item = _parse_rss_node(node, root.tag == ATOM + "feed", source_id, now,
-                               window_hours, max_summary_chars, audio_only)
+                               window_hours, max_summary_chars, has_audio)
         if item:
             result.append(item)
     return result
@@ -367,8 +398,27 @@ def _markdown_heading(line: str) -> str | None:
 
 
 def _collect_rss(source: dict, source_id: str, now: datetime, fetch, limit: int, max_bytes: int, max_chars: int, window: int, issues: list[dict]) -> list[dict]:
-    return parse_rss(fetch(source["url"], max_bytes), source_id, now, window, limit, max_chars,
-                     audio_only=bool(source.get("audio_only", False)))
+    items = parse_rss(fetch(source["url"], max_bytes), source_id, now, window, limit, max_chars,
+                      audio_only=source.get("audio_only", False), mark_audio=bool(source.get("audio_only_modes")))
+    if source.get("audio_only_modes"):
+        for item in items:
+            item["category"] = "podcast" if item.get("evidence_kind") == "show_notes" else "roundup"
+    if source_id != "codex-releases":
+        return items
+    # Consecutive preview tags often contain only "Release <version>".
+    # Keep substantive release notes as individual stories.
+    groups = {}
+    releases = []
+    for item in sorted(items, key=lambda row: row["published_at"], reverse=True):
+        tag = re.fullmatch(r"(?:rust-v)?(\d+\.\d+\.\d+-alpha)\.\d+", item["title"])
+        version = item["title"].removeprefix("rust-v")
+        if tag and item["evidence"].strip() in {"", version, f"Release {version}", f"Release rust-v{version}"}:
+            existing = groups.setdefault(tag[1], item)
+            if existing is not item:
+                existing["urls"].append(item["url"])
+                continue
+        releases.append(item)
+    return releases
 
 
 def _collect_arxiv(source: dict, source_id: str, now: datetime, fetch, limit: int, max_bytes: int, max_chars: int, window: int, issues: list[dict]) -> list[dict]:
@@ -842,7 +892,67 @@ def _collect_curated_readme(source: dict, source_id: str, now: datetime, fetch,
     return items[:limit]
 
 
-def _collect_searxng(source: dict, source_id: str, now: datetime, fetch, limit: int, max_bytes: int, max_chars: int, window: int, issues: list[dict]) -> list[dict]:
+X_STATUS = re.compile(
+    r"https?://(?:www\.)?(?:x|twitter)\.com/([a-z0-9_]+)/status/(\d{16,19})/?(?:[?#].*)?", re.I)
+
+
+def _story_url(url):
+    match = X_STATUS.fullmatch(url)
+    return f"https://x.com/{match[1].lower()}/status/{match[2]}" if match else url
+
+
+def _x_posts(results, account, source_id, now, fetch, limit, max_chars, window, stats):
+    stats.update(results=len(results), matching=0, stale=0, unverified=0, verified=0)
+    posts = {}
+    for result in results:
+        if not isinstance(result, dict) or not isinstance(result.get("url"), str):
+            continue
+        match = X_STATUS.fullmatch(result["url"])
+        if not match or match[1].lower() != account.lower():
+            continue
+        post_id = match[2]
+        if post_id in posts:
+            continue
+        posts[post_id] = datetime.fromtimestamp(
+            ((int(post_id) >> 22) + 1288834974657) / 1000, timezone.utc)
+    stats["matching"] = len(posts)
+    fresh = [key for key in posts if now - timedelta(hours=window) <= posts[key] <= now]
+    stats["stale"] = len(posts) - len(fresh)
+    items = []
+    for key in sorted(fresh, key=int, reverse=True)[:2 * limit]:
+        if len(items) == limit:
+            break
+        item = _fetch_x_post(account, key, posts[key], now, fetch, max_chars,
+                             source_id, window, stats)
+        if item is not None:
+            items.append(item)
+    stats["verified"] = len(items)
+    stats["unchecked"] = len(fresh) - len(items) - stats["unverified"]
+    return items
+
+
+def _fetch_x_post(account, key, published, now, fetch, max_chars, source_id, window, stats):
+    url = f"https://x.com/{account}/status/{key}"
+    endpoint = "https://publish.twitter.com/oembed?" + urlencode({"url": url, "omit_script": "true"})
+    try:
+        embed = _json(fetch, endpoint, 100_000)
+        author = embed.get("author_url", "") if isinstance(embed, dict) else ""
+        if not isinstance(author, str) or not re.fullmatch(
+                rf"https://(?:www\.)?(?:x|twitter)\.com/{re.escape(account)}/?", author, re.I):
+            raise ValueError("account not confirmed")
+        paragraph = re.search(r"<p\b[^>]*>(.*?)</p>", embed.get("html") or "", re.I | re.S)
+        body = plain(paragraph[1]) if paragraph else ""
+        if not body:
+            raise ValueError("missing post text")
+    except (OSError, ValueError, TypeError, http.client.HTTPException):
+        stats["unverified"] += 1
+        return None
+    item = _item(body.splitlines()[0][:160], url, published, body, source_id, now, window, max_chars)
+    item.update(primary_source="@" + account, evidence_kind="x_post")
+    return item
+
+
+def _collect_searxng(source: dict, source_id: str, now: datetime, fetch, limit: int, max_bytes: int, max_chars: int, window: int, issues: list[dict], stats=None) -> list[dict]:
     items = []
     endpoint = os.environ.get("AI_DIGEST_SEARCH_URL") or os.environ.get("SEARXNG_URL", "")
     if not endpoint:
@@ -854,9 +964,13 @@ def _collect_searxng(source: dict, source_id: str, now: datetime, fetch, limit: 
     url = endpoint.rstrip("/") + "/search?" + urlencode({"q": source["query"], "format": "json"})
     _public_url(url, allow_loopback=allow_loopback)
     if allow_loopback and getattr(fetch, "supports_loopback_search", False):
-        results = json.loads(fetch(url, max_bytes, allow_loopback=True)).get("results", [])
+        response = json.loads(fetch(url, max_bytes, allow_loopback=True))
     else:
-        results = _json(fetch, url, max_bytes).get("results", [])
+        response = _json(fetch, url, max_bytes)
+    results = response.get("results", [])
+    if source.get("x_account"):
+        return _collect_searxng_x_posts(source, source_id, now, fetch, limit, max_chars, window,
+                                        response, results, stats, issues)
     for result in results[:limit]:
         item = _item(result.get("title", ""), result.get("url", ""),
                      _date(result.get("publishedDate") or result.get("published_at")),
@@ -864,6 +978,19 @@ def _collect_searxng(source: dict, source_id: str, now: datetime, fetch, limit: 
         if item:
             item["full_text_available"] = False
             items.append(item)
+    return items
+
+
+def _collect_searxng_x_posts(source, source_id, now, fetch, limit, max_chars, window,
+                             response, results, stats, issues):
+    stats = stats if stats is not None else {}
+    stats["unresponsive_engines"] = len(response.get("unresponsive_engines") or [])
+    items = _x_posts(results, source["x_account"], source_id, now, fetch, limit, max_chars,
+                     window, stats)
+    if not items or stats["unverified"] or stats["unresponsive_engines"]:
+        degraded = stats["unverified"] or stats["unresponsive_engines"]
+        issues.append({"id": source_id, "kind": "degraded" if degraded else "empty",
+                       "reason": ", ".join(f"{key}={value}" for key, value in stats.items())})
     return items
 
 
@@ -881,7 +1008,7 @@ SOURCE_COLLECTORS = {
 }
 
 
-def _source(source: dict, defaults: dict, now: datetime, fetch) -> tuple[list[dict], list[dict]]:
+def _source(source: dict, defaults: dict, now: datetime, fetch, stats=None) -> tuple[list[dict], list[dict]]:
     source_id = source["id"]
     kind = source["type"]
     limit = int(source.get("max_items", defaults.get("max_items", 25)))
@@ -892,11 +1019,17 @@ def _source(source: dict, defaults: dict, now: datetime, fetch) -> tuple[list[di
     collector = SOURCE_COLLECTORS.get(kind)
     if collector is None:
         raise ValueError("unknown source type: " + str(kind))
-    items = collector(source, source_id, now, fetch, limit, max_bytes, max_chars, window, issues)
-    if not items and not (kind == "searxng" and issues and issues[-1]["kind"] == "unavailable"):
+    if source.get("audio_only_modes"):
+        mode = defaults.get("mode", "daily")
+        source = {**source, "audio_only": mode in source["audio_only_modes"]}
+    args = (source, source_id, now, fetch, limit, max_bytes, max_chars, window, issues)
+    items = collector(*args, stats=stats) if source.get("x_account") else collector(*args)
+    if not items and not (kind == "searxng" and issues):
         issues.append({"id": source_id, "kind": "empty", "reason": "no items in window"})
     for item in items:
         item.setdefault("category", source.get("category", "news"))
+        if source.get("primary_source") and defaults.get("mode", "daily") == "daily":
+            item["primary_source"] = source["primary_source"]
     return items, issues
 
 
@@ -934,7 +1067,7 @@ def _merge_duplicate(match: dict, item: dict) -> None:
     match["urls"] = sorted(set(match["urls"] + item["urls"]))
     match["score"] += item["score"]
     match["discussion_count"] += item["discussion_count"]
-    if len(item["evidence"]) > len(match["evidence"]):
+    if not match.get("primary_source") and len(item["evidence"]) > len(match["evidence"]):
         match["evidence"] = item["evidence"]
         match["full_text_available"] = item["full_text_available"]
         _merge_duplicate_metadata(match, item)
@@ -970,7 +1103,7 @@ def _importance(item: dict, now: datetime, window_hours: int) -> float:
 
 
 def _select_items(items: list[dict], limit: int, mode: str, now: datetime,  # noqa: S3776
-                  window_hours: int, *, history: list[dict] | None = None) -> list[dict]:
+                  window_hours: int, *, history: list[dict] | None = None, selection=None) -> list[dict]:
     from feedback import preference_bonus
 
     bonuses = {id(item): preference_bonus(item, history or []) for item in items}
@@ -1008,6 +1141,14 @@ def _select_items(items: list[dict], limit: int, mode: str, now: datetime,  # no
                 primary = candidate["source_ids"][0]
                 counts[primary] = counts.get(primary, 0) + 1
                 break
+    if mode == "daily" and selection is not None:
+        from selection import select_daily
+        baseline = [item["url"] for item in selected]
+        picked = set(baseline)
+        ordered = selected + [item for item in ranked if item["url"] not in picked]
+        selected, method = select_daily(ordered, limit, history or [])
+        selection.update(method=method, baseline_urls=baseline,
+                         primary=sum(bool(i.get("primary_source")) for i in selected))
     return selected
 
 
@@ -1033,10 +1174,12 @@ def _source_capacity_available(item: dict, ranked: list[dict], selected: list[di
         for other in ranked if other not in selected)
 
 
-def _collect_sources(sources: list[dict], defaults: dict, now: datetime, fetch) -> tuple[list[dict], list[dict]]:
+def _collect_sources(sources: list[dict], defaults: dict, now: datetime, fetch, stats=None) -> tuple[list[dict], list[dict]]:
     raw, issues = [], []
     with ThreadPoolExecutor(max_workers=min(6, max(1, len(sources)))) as pool:
-        futures = {pool.submit(_source, source, defaults, now, fetch): source for source in sources}
+        futures = {pool.submit(_source, source, defaults, now, fetch,
+                               stats.get(source["id"]) if stats is not None else None): source
+                   for source in sources}
         for future in as_completed(futures):
             source = futures[future]
             try:
@@ -1044,7 +1187,7 @@ def _collect_sources(sources: list[dict], defaults: dict, now: datetime, fetch) 
                 raw.extend(items)
                 issues.extend(source_issues)
             except (ValueError, KeyError, TypeError, AttributeError, IndexError,
-                    OverflowError, ET.ParseError, OSError) as exc:  # noqa: S5713
+                    OverflowError, ET.ParseError, OSError, http.client.HTTPException) as exc:  # noqa: S5713
                 issues.append({"id": source.get("id", "unknown"), "kind": "failed", "reason": str(exc)[:160]})
     return raw, issues
 
@@ -1066,7 +1209,7 @@ def _fetch_discussions(item: dict, fetch) -> None:
             body = plain(comment.get("text", ""))[:400]
             if body:
                 item["discussion_excerpts"].append({"source_id": "hackernews", "text": body})
-        except (OSError, ValueError, TypeError) as exc:  # noqa: S5713
+        except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:  # noqa: S5713
             item["discussion_issue"] = f"Hacker News comment {comment_id} unavailable: {exc}"
     reddit_id = item.pop("reddit_post_id", "")
     max_comments = min(5, item.pop("max_comments", 5))
@@ -1083,7 +1226,7 @@ def _fetch_reddit_comments(item: dict, reddit_id: str, max_comments: int, fetch)
             body = plain(row.get("data", {}).get("body", ""))[:400]
             if row.get("kind") == "t1" and body:
                 item["discussion_excerpts"].append({"source_id": "reddit", "text": body})
-    except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:  # noqa: S5713
+    except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError) as exc:  # noqa: S5713
         item["discussion_issue"] = f"Reddit comments unavailable: {str(exc)[:120]}"
 
 
@@ -1107,11 +1250,11 @@ def _read_article(item: dict, defaults: dict, fetch) -> None:  # noqa: S3776
                 item["evidence"] = (item.get("evidence", "") + "\nRepository README excerpt: " + readme)[
                     :int(defaults.get("max_article_chars", 4500))]
                 item["evidence_kind"] = "repository_readme"
-            except (OSError, ValueError, TypeError, AttributeError, binascii.Error) as exc:  # noqa: S5713
+            except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError, binascii.Error) as exc:  # noqa: S5713
                 item["read_issue"] = f"repository README unavailable: {str(exc)[:100]}"
         return
     if (item["full_text_available"] or item.get("evidence_kind") in
-            {"abstract", "benchmark_result", "model_metadata", "show_notes", "reddit_search_snippet"}):
+            {"abstract", "benchmark_result", "model_metadata", "show_notes", "reddit_search_snippet", "x_post"}):
         return
     try:
         body = fetch(item["url"], min(int(defaults.get("max_response_bytes", 5_242_880)), 2_000_000))
@@ -1128,7 +1271,7 @@ def _read_article(item: dict, defaults: dict, fetch) -> None:  # noqa: S3776
             item["evidence_kind"] = "page_text"
         else:
             item["read_issue"] = "article body unavailable or too short"
-    except (OSError, ValueError) as exc:  # noqa: S5713
+    except (OSError, http.client.HTTPException, ValueError) as exc:  # noqa: S5713
         item["read_issue"] = str(exc)[:120]
 
 
@@ -1144,6 +1287,7 @@ def collect(config: dict, *, now: datetime | None = None, fetch=None,  # noqa: S
         raise ValueError("unknown digest mode")
     now = now or datetime.now(timezone.utc)
     defaults = dict(config.get("defaults", {}))
+    defaults["mode"] = mode
     profile = config.get("profiles", {}).get(mode, {})
     defaults["window_hours"] = (window_hours if window_hours is not None else
                                  int(profile.get("window_hours", defaults.get("window_hours", 24))))
@@ -1156,22 +1300,38 @@ def collect(config: dict, *, now: datetime | None = None, fetch=None,  # noqa: S
             return http_fetch(url, max_bytes, timeout=timeout, allow_loopback=allow_loopback)
         fetch.supports_loopback_search = True
     sources = [source for source in config["sources"] if mode in source.get("modes", ["daily"])]
-    raw, issues = _collect_sources(sources, defaults, now, fetch)
+    source_stats = {s["id"]: {} for s in sources if s.get("x_account")}
+    requests = _RequestLog(fetch)
+    raw, issues = _collect_sources(sources, defaults, now, requests, source_stats)
+    candidate_links = len({url for item in raw for url in item["urls"]})
     in_window = len(raw)
     if topic:
         words = _topic_words(topic)
         raw = [item for item in raw if words & _topic_words(item["title"] + " " + item["evidence"])]
+    # A roundup may link to the same event. Preserve the original publisher's
+    # URL and evidence regardless of which concurrent fetch finished first.
+    if mode == "daily":
+        raw.sort(key=lambda item: (not bool(item.get("primary_source")), item["url"]))
     merged = _deduplicate(raw)
     previously_sent = seen_items or []
-    sent_urls = {item["url"] for item in previously_sent}
+    sent_urls = {_story_url(item["url"]) for item in previously_sent}
     fresh = [item for item in merged
-             if not sent_urls.intersection(item.get("urls", [item["url"]]))
+             if not any(_story_url(url) in sent_urls for url in item["urls"])
              and _duplicate_match(item, previously_sent) is None]
-    selected = _select_items(fresh, limit, mode, now, defaults["window_hours"], history=history)
-    _hydrate_items(selected, defaults, fetch)
+    selection = {}
+    selected = _select_items(fresh, limit, mode, now, defaults["window_hours"],
+                             history=history, selection=selection)
+    for account_id, counters in source_stats.items():
+        counters["selected"] = sum(account_id in item["source_ids"] for item in selected)
+    _hydrate_items(selected, defaults, requests)
+    request_report = {"candidate_links": candidate_links,
+                      "selected_links": len({url for item in selected for url in item["urls"]}),
+                      "requested_urls": len(requests.urls), "by_host": dict(sorted(requests.by_host.items()))}
     return {"schema_version": 1, "mode": mode, "generated_at": now.isoformat().replace(UTC_SUFFIX, "Z"),
             "window_hours": defaults["window_hours"], "limit": limit, "topic": topic or None,
-            "items": selected, "source_issues": sorted(issues, key=lambda issue: issue["id"]),
+            "items": selected, "source_stats": source_stats, "selection": selection,
+            "request_report": request_report,
+            "source_issues": sorted(issues, key=lambda issue: issue["id"]),
             "stats": {"fetched": in_window, "after_dedup": len(merged),
                       "repeated_excluded": len(merged) - len(fresh), "returned": len(selected)}}
 
@@ -1218,6 +1378,11 @@ def main(argv: list[str] | None = None) -> int:
                          seen_items=seen_items)
         if feedback_issue:
             result["source_issues"].append(feedback_issue)
+        if result.get("selection"):
+            if feedback_issue:
+                result["selection"]["method"] = "history_unavailable"
+            elif not owner:
+                result["selection"]["method"] = "no_owner"
         result["run_id"] = run_id
         args.state_dir.mkdir(mode=0o750, parents=True, exist_ok=True)
         output = args.state_dir / f"raw-{run_id}.json"

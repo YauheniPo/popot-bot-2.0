@@ -11,6 +11,7 @@ from pathlib import Path
 import socket
 import ssl
 import sys
+import tempfile
 import threading
 import unittest
 from unittest.mock import patch, MagicMock
@@ -29,6 +30,147 @@ NOW = datetime(2026, 9, 25, 12, tzinfo=timezone.utc)
 
 
 class CollectNewsTests(unittest.TestCase):
+    def test_run_counts_source_and_article_requests_separately_from_news_links(self):
+        url = "https://feeds.test/rss?key=private"
+        cfg = {"version": 1, "sources": [{"id": name, "type": "rss", "url": url}
+                                         for name in ("first", "second")]}
+        feed = b"""<rss><channel><item><title>News item</title><link>https://article.test/story</link>
+          <pubDate>Fri, 25 Sep 2026 11:00:00 GMT</pubDate><description>Excerpt</description>
+          </item></channel></rss>"""
+        def fetch(address, size):
+            if address == url:
+                return feed
+            raise http.client.IncompleteRead(b"partial")
+
+        result = collect(cfg, now=NOW, fetch=fetch)
+        self.assertEqual(len(result["items"]), 1)
+        self.assertEqual(result["request_report"], {
+            "candidate_links": 1, "selected_links": 1, "requested_urls": 2,
+            "by_host": {"feeds.test": {"ok": 2, "failed": 0},
+                        "article.test": {"ok": 0, "failed": 1}}})
+        self.assertNotIn("private", json.dumps(result["request_report"]))
+
+    def test_daily_sources_include_hermes_accounts_and_direct_feeds(self):
+        cfg = json.loads(Path(__file__).with_name("sources.json").read_text())
+        accounts = [s["x_account"] for s in cfg["sources"] if "x_account" in s]
+        self.assertEqual(len(set(accounts)), 25)
+        self.assertIn("thsottiaux", accounts)
+        daily = {s["id"] for s in cfg["sources"] if "daily" in s.get("modes", ["daily"])}
+        self.assertLessEqual(
+            {"claude-code-releases", "huggingface-blog", "codex-releases", "import-ai",
+             "latent-space", "one-useful-thing"}, daily)
+
+    def test_verified_x_post_after_invalid_results_survives_undated_search(self):
+        from collect_news import _source
+        post_id = str((int(NOW.timestamp() * 1000) - 1288834974657) << 22)
+        url = "https://x.com/thsottiaux/status/" + post_id
+        results = [{"url": "https://example.org/irrelevant", "publishedDate": NOW.isoformat(),
+                    "title": "Unrelated"}, {"url": url + "?lang=en", "title": "Codex release"}]
+        source = {"id": "tibo", "type": "searxng", "query": "Codex", "max_items": 1,
+                  "x_account": "thsottiaux"}
+        def fetch(address, size):
+            if address.startswith("https://publish.twitter.com/oembed?"):
+                return json.dumps({"author_url": "https://x.com/thsottiaux",
+                                   "html": "<blockquote><p>Codex release notes</p></blockquote>"}).encode()
+            return json.dumps({"results": results}).encode()
+        with patch("collect_news._public_url"), patch.dict("os.environ", AI_DIGEST_SEARCH_URL="https://search.test"):
+            items, issues = _source(source, {}, NOW, fetch)
+        self.assertEqual([i["url"] for i in items], [url])
+        self.assertEqual(items[0]["primary_source"], "@thsottiaux")
+        self.assertIn("Codex release notes", items[0]["evidence"])
+
+    def test_semantic_selection_prefers_relevant_primary_and_validates_ids(self):
+        from selection import select_daily
+        pool = [{"url": f"https://example.org/{i}", "title": str(i), "evidence": "story"}
+                for i in range(4)]
+        pool[2]["primary_source"] = "Simon Willison"
+        history = [{"title": "Earlier topic", "evidence": "", "score": 3}]
+        chosen, status = select_daily(pool, 2, history, lambda data: [1, 2])
+        self.assertEqual((chosen, status), ([pool[2], pool[1]], "semantic"))
+        for ids in ([100], [1, 1], [True], "1"):
+            chosen, status = select_daily(pool, 2, history, lambda data: ids)
+            self.assertEqual(status, "fallback")
+            self.assertIn(pool[2], chosen)
+
+    def test_x_processing_rejects_stale_and_wrong_author_then_continues(self):
+        from collect_news import _x_posts
+        recent = (int(NOW.timestamp() * 1000) - 1288834974657) << 22
+        def row(key):
+            return {"url": f"https://x.com/simonw/status/{key}"}
+        def fetch(url, size):
+            author = "wrong" if str(recent) in url else "simonw"
+            return json.dumps({"author_url": "https://twitter.com/" + author,
+                               "html": "<p>Verified public note</p>"}).encode()
+        stats = {}
+        items = _x_posts([row(recent), row(recent - 1), row(recent - (86401000 << 22)),
+                          row(recent - 1)], "simonw", "simon", NOW, fetch, 1, 400, 24, stats)
+        self.assertEqual([i["url"] for i in items], [row(recent - 1)["url"]])
+        self.assertEqual(stats, {"results": 4, "matching": 3, "stale": 1, "verified": 1,
+                                 "unverified": 1, "unchecked": 0})
+
+    def test_release_group_keeps_links_and_preserves_distinct_release_notes(self):
+        from collect_news import _collect_rss
+        atom = '<feed xmlns="http://www.w3.org/2005/Atom">' + "".join(
+            f'<entry><title>{v}</title><link href="https://github.com/openai/codex/releases/tag/{v}"/>'
+            f'<updated>2026-09-25T0{n}:00:00Z</updated><summary>{body}</summary></entry>'
+            for n, v, body in [(3, "1.2.3-alpha.3", "Release 1.2.3-alpha.3"),
+                               (2, "1.2.3-alpha.2", "Release 1.2.3-alpha.2"),
+                               (1, "1.2.3-alpha.1", "New session handling")]) + "</feed>"
+        releases = _collect_rss({"url": "feed"}, "codex-releases", NOW, lambda *_: atom.encode(),
+                                20, 10000, 1200, 24, [])
+        self.assertEqual([r["title"] for r in releases], ["1.2.3-alpha.3", "1.2.3-alpha.1"])
+        self.assertEqual(len(releases[0]["urls"]), 2)
+
+    def test_unavailable_model_and_neutral_history_keep_local_primary_selection(self):
+        import subprocess
+        from selection import select_daily
+        rows = [{"title": str(i), "url": str(i)} for i in range(2)]
+        rows[1]["primary_source"] = "OpenAI Codex"
+        ask = MagicMock(side_effect=subprocess.TimeoutExpired("ranking", 1))
+        self.assertEqual(select_daily(rows, 1, [{"score": 2}], ask), ([rows[1]], "no_ratings"))
+        ask.assert_not_called()
+        result = select_daily(rows, 1, [{"score": 1, "title": "Old story"}], ask)
+        self.assertEqual(result, ([rows[1]], "fallback"))
+        self.assertNotIn("url", ask.call_args.args[0]["examples"][0])
+
+    def test_ranker_uses_only_configured_model_without_paid_openrouter(self):
+        import io
+        from types import SimpleNamespace
+        from selection import main
+        client = MagicMock()
+        client.with_options.return_value = client
+        client.chat.completions.create.return_value.choices = [
+            SimpleNamespace(message=SimpleNamespace(content="[0]"))]
+        resolve = MagicMock(return_value=(client, "configured:free"))
+        cfg = {"model": {"provider": "openrouter", "default": "configured:free"}}
+        class StatusError(Exception):
+            status_code = 402
+
+        chain = [{"provider": "openrouter", "model": "paid"},
+                 {"provider": "openrouter", "model": "recovery:free"}]
+        modules = {"dotenv": SimpleNamespace(load_dotenv=MagicMock()),
+                   "hermes_cli.fallback_config": SimpleNamespace(get_fallback_chain=lambda _: chain),
+                   "openai": SimpleNamespace(APIStatusError=StatusError, APIConnectionError=ConnectionError),
+                   "hermes_cli.config": SimpleNamespace(load_config_readonly=lambda: cfg),
+                   "agent.auxiliary_client": SimpleNamespace(resolve_provider_client=resolve)}
+        with patch.dict(sys.modules, modules), patch("sys.stdin", io.StringIO("{}")), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            main()
+            self.assertEqual(json.loads(out.getvalue()), [0])
+            self.assertEqual(client.chat.completions.create.call_args.kwargs["model"], "configured:free")
+            request = client.chat.completions.create.call_args.kwargs
+            self.assertGreater(request["max_tokens"], 800)  # 800 exhausted reasoning before the JSON answer on VPS.
+            self.assertEqual(request["extra_body"]["reasoning"]["effort"], "none")
+            cfg["model"]["default"] = "paid-model"
+            with self.assertRaisesRegex(ValueError, "free OpenRouter"):
+                main()
+            resolve.assert_called_once()
+            cfg["model"] = {"provider": "ollama-cloud", "default": "main"}
+            client.chat.completions.create.side_effect = [
+                StatusError(), SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="[]"))])]
+            main()
+            self.assertEqual(resolve.call_args.args, ("openrouter", "recovery:free"))
+
     def test_read_article_fetches_github_readme_for_project(self):
         from collect_news import _read_article
 
@@ -1618,6 +1760,141 @@ class CollectNewsTests(unittest.TestCase):
         self.assertEqual(len(result["items"]), 1)
         self.assertIn("Reddit comments unavailable: comment fetch failed",
                       result["items"][0]["discussion_issue"])
+
+
+class CollectionMissingCoverageTests(unittest.TestCase):
+    """Close the remaining branches of code added by PR #105."""
+    NOW = datetime(2026, 9, 25, 12, tzinfo=timezone.utc)
+    RUN_ID = "20260925-090000-abcdef12"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.state = Path(self.temp.name)
+
+    def test_request_log_substitutes_invalid_host(self):
+        from collect_news import _RequestLog
+        log = _RequestLog(lambda url, max_bytes, **kwargs: b"data")
+        log("http://[::1", 1000)
+        self.assertEqual(log.by_host, {"(некорректный адрес)": {"ok": 1, "failed": 0}})
+
+    def test_collect_rss_audio_only_modes_categories_items(self):
+        from collect_news import _collect_rss
+        rss = ('<rss version="2.0"><channel><item><title>Show</title>'
+               '<link>https://example.org/1</link>'
+               '<pubDate>Fri, 25 Sep 2026 08:00:00 GMT</pubDate><description>show notes</description>'
+               '<enclosure type="audio/mpeg" url="https://example.org/1.mp3"/></item></channel></rss>')
+        source = {"url": "feed", "audio_only_modes": ["daily"], "audio_only": False}
+        items = _collect_rss(source, "podcast", self.NOW,
+                             lambda *_: rss.encode(), 20, 10000, 1200, 24, [])
+        self.assertEqual(items[0]["category"], "podcast")
+
+    def test_collect_rss_audio_only_without_items_skips_loop(self):
+        from collect_news import _collect_rss
+        source = {"url": "feed", "audio_only_modes": ["daily"], "audio_only": False}
+        items = _collect_rss(source, "podcast", self.NOW,
+                             lambda *_: b"<rss version=\"2.0\"><channel></channel></rss>",
+                             20, 10000, 1200, 24, [])
+        self.assertEqual(items, [])
+
+    def test_x_posts_skips_invalid_result_and_stops_at_limit(self):
+        from collect_news import _x_posts
+        now = self.NOW
+        pid1 = str((int(now.timestamp() * 1000) - 1288834974657) << 22)
+        pid2 = str((int(now.timestamp() * 1000) - 1288834974658) << 22)
+        url1 = "https://x.com/thsottiaux/status/" + pid1
+        url2 = "https://x.com/thsottiaux/status/" + pid2
+        embed = json.dumps({"author_url": "https://x.com/thsottiaux",
+                            "html": "<blockquote><p>Release notes</p></blockquote>"}).encode()
+        stats = {}
+        results = ["plain string", {"url": url1 + "?x=1"}, {"url": url2}, {"url": url1}]
+
+        def fetch(address, size):
+            return embed
+
+        items = _x_posts(results, "thsottiaux", "tibo", now, fetch, 1, 200, 24, stats)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(stats["verified"], 1)
+
+    def test_x_posts_raises_when_post_text_is_missing(self):
+        from collect_news import _x_posts
+        post_id = str((int(self.NOW.timestamp() * 1000) - 1288834974657) << 22)
+        url = "https://x.com/thsottiaux/status/" + post_id
+        embed = json.dumps({"author_url": "https://x.com/thsottiaux",
+                            "html": "<p></p>"}).encode()
+        stats = {}
+
+        def fetch(address, size):
+            return embed
+
+        _x_posts([{"url": url}], "thsottiaux", "tibo", self.NOW, fetch, 1, 200, 24, stats)
+        self.assertEqual(stats["unverified"], 1)
+
+    def test_searxng_x_account_without_items_records_empty_issue(self):
+        from collect_news import _source
+        source = {"id": "sx", "type": "searxng", "query": "Codex",
+                  "x_account": "thsottiaux", "max_items": 1, "modes": ["daily"]}
+        stats = {}
+        issues = []
+
+        def fetch(address, size):
+            return json.dumps({"results": []}).encode()
+
+        with patch("collect_news._public_url"), \
+                patch.dict("os.environ", AI_DIGEST_SEARCH_URL="https://search.test"):
+            items, new_issues = _source(source, stats, self.NOW, fetch)
+        self.assertEqual(items, [])
+        self.assertEqual([issue["kind"] for issue in new_issues], ["empty"])
+
+    def test_collect_covers_audio_only_primary_source_and_source_stats(self):
+        from collect_news import collect
+        atom = ('<rss version="2.0"><channel><item><title>Item</title>'
+                '<link>https://example.org/i</link>'
+                '<pubDate>Fri, 25 Sep 2026 08:00:00 GMT</pubDate><description>s</description>'
+                '<enclosure type="audio/mpeg" url="https://example.org/a.mp3"/></item></channel></rss>')
+        cfg = {"version": 1, "defaults": {"max_items": 5, "window_hours": 24},
+               "sources": [
+                   {"id": "rss-a", "type": "rss", "url": "https://example.org/feed",
+                    "audio_only_modes": ["daily"], "primary_source": "Acme", "modes": ["daily"]},
+                   {"id": "sx", "type": "searxng", "query": "q", "x_account": "sxacct",
+                    "modes": ["daily"]},
+               ]}
+
+        def fetch(url, max_bytes, **kwargs):
+            if "search" in url:
+                return json.dumps({"results": []}).encode()
+            return atom.encode()
+
+        with patch("collect_news._public_url"), \
+                patch.dict("os.environ", AI_DIGEST_SEARCH_URL="https://search.test"):
+            result = collect(cfg, now=self.NOW, fetch=fetch)
+        self.assertTrue(any(item.get("primary_source") == "Acme" for item in result["items"]))
+        self.assertEqual(result["source_stats"]["sx"]["selected"], 0)
+
+    def test_collect_main_marks_no_owner_when_owner_is_ambiguous(self):
+        from collect_news import main
+        sources = self.state / "sources.json"
+        sources.write_text(json.dumps({"version": 1,
+                                       "defaults": {"max_items": 5, "window_hours": 24},
+                                       "sources": [{"id": "rss-a", "type": "rss",
+                                                    "url": "https://example.org/feed",
+                                                    "primary_source": "Acme", "modes": ["daily"]}]}))
+        state = self.state / "state"
+        state.mkdir()
+        atom = ('<rss version="2.0"><channel><item><title>Item</title>'
+                '<link>https://example.org/i</link>'
+                '<pubDate>Fri, 25 Sep 2026 08:00:00 GMT</pubDate><description>s</description>'
+                '<enclosure type="audio/mpeg" url="https://example.org/a.mp3"/></item></channel></rss>')
+
+        def fetch(url, max_bytes, **kwargs):
+            return atom.encode()
+
+        with patch("collect_news.http_fetch", fetch), \
+                patch("feedback.owner_for_digest_jobs", return_value=None):
+            main(["--sources", str(sources), "--state-dir", str(state),
+                  "--run-id", self.RUN_ID])
+        raw = json.loads((state / f"raw-{self.RUN_ID}.json").read_text())
+        self.assertEqual(raw["selection"]["method"], "no_owner")
 
 
 if __name__ == "__main__":
