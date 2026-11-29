@@ -871,7 +871,7 @@ class ApplyHermesPatchesTests(unittest.TestCase):
             "asyncio.create_subprocess_exec", patches["# Local Hermes: doctor handler"]
         )
         self.assertIn(
-            "*_resolve_hermes_bin()", patches["# Local Hermes: doctor handler"]
+            "*command,", patches["# Local Hermes: doctor handler"]
         )
         self.assertNotIn(
             "str(_resolve_hermes_bin())", patches["# Local Hermes: doctor handler"]
@@ -883,20 +883,62 @@ class ApplyHermesPatchesTests(unittest.TestCase):
             patches["# Local Hermes: doctor route"],
         )
 
-    def test_doctor_handler_migration_expands_the_resolved_command_argv(self) -> None:
-        handler = next(
-            new
-            for _path, marker, _old, new in apply_hermes_patches._PATCHES
-            if marker == "# Local Hermes: doctor handler"
-        ).replace("*_resolve_hermes_bin()", "str(_resolve_hermes_bin())")
+    def run_doctor_handler(self, script, deadline):
+        handler = next(new for _, marker, _, new in apply_hermes_patches._PATCHES
+                       if marker == "# Local Hermes: doctor handler")
+        namespace = {"asyncio": asyncio, "MessageEvent": object, "os": os}
+        exec(textwrap.dedent(handler), namespace)
+        gateway = SimpleNamespace(_resolve_hermes_bin=lambda: [sys.executable, "-c", script])
+        with mock.patch.dict(sys.modules, {"gateway.run": gateway}), mock.patch.object(
+                asyncio, "wait_for", deadline):
+            return asyncio.run(namespace["_handle_doctor_command"](None, None))
 
-        migrated, changed = apply_hermes_patches._migrate_doctor_handler_source(
-            "gateway/slash_commands.py", handler
-        )
+    def test_doctor_returns_final_findings_when_cli_needs_more_than_thirty_seconds(self):
+        real_wait_for = asyncio.wait_for
+        async def simulated_duration(awaitable, timeout):
+            # Model a 35-second CLI without delaying the suite.
+            return await real_wait_for(awaitable, timeout=0 if timeout < 35 else 5)
+        script = "print('x' * 5000); print('Found 2 issue(s) to address:'); raise SystemExit(1)"
+        reply = self.run_doctor_handler(script, simulated_duration)
+        self.assertIn("Found 2 issue(s) to address:", reply)
+        self.assertLess(len(reply), 4096)
 
-        self.assertTrue(changed)
-        self.assertIn("*_resolve_hermes_bin()", migrated)
-        self.assertNotIn("str(_resolve_hermes_bin())", migrated)
+    def test_doctor_reaps_the_cli_after_timeout_or_cancellation(self):
+        for exception in (asyncio.TimeoutError, asyncio.CancelledError):
+            with self.subTest(exception=exception), tempfile.TemporaryDirectory() as directory:
+                ready = Path(directory) / "pid"
+
+                async def interrupt(awaitable, timeout):
+                    awaitable.close()
+                    for _ in range(500):
+                        if ready.exists() and ready.read_text().isdigit():
+                            raise exception()
+                        await asyncio.sleep(0.01)
+                    self.fail("diagnostic subprocess did not start")
+
+                script = ("from pathlib import Path; import os, time; "
+                          "print('Completed configuration checks', flush=True); "
+                          f"Path({str(ready)!r}).write_text(str(os.getpid())); time.sleep(20)")
+                if exception is asyncio.TimeoutError:
+                    reply = self.run_doctor_handler(script, interrupt)
+                    self.assertIn("timed out", reply)
+                    self.assertIn("Completed configuration checks", reply)
+                else:
+                    with self.assertRaises(asyncio.CancelledError):
+                        self.run_doctor_handler(script, interrupt)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(ready.read_text()), 0)
+
+    def test_doctor_migrates_both_installed_handlers_without_patch_metadata(self):
+        path, _, anchor, new = next(entry for entry in apply_hermes_patches._PATCHES
+                                    if entry[1] == "# Local Hermes: doctor handler")
+        previous = apply_hermes_patches._LEGACY_DOCTOR_HANDLER
+        migrate = apply_hermes_patches._migrate_doctor_handler_source
+        for legacy in (previous, previous.replace("*_resolve_hermes_bin()", "str(_resolve_hermes_bin())")):
+            self.assertEqual(migrate(path, anchor + legacy), (new, True))
+        self.assertEqual(migrate(path, new), (new, False))
+        with self.assertRaises(apply_hermes_patches.PatchMigrationError):
+            migrate(path, anchor + previous.replace("timeout=30", "timeout=31"))
 
     def test_telegram_usage_ranking_preserves_pins_and_refreshes_the_menu(self) -> None:
         patches = {

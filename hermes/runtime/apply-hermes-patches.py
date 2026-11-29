@@ -273,27 +273,56 @@ def _migrate_installed_gw_restart() -> int:
     return len(planned_writes)
 
 
+# Older installations can have either spelling of the argv call and no patch
+# fingerprint. Upgrade only the exact shipped handler in those installations.
+_LEGACY_DOCTOR_HANDLER = r'''    async def _handle_doctor_command(self, event: MessageEvent) -> str:
+        """Handle /doctor with the read-only Hermes diagnostic command."""
+        from gateway.run import _resolve_hermes_bin
+
+        process = None
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *_resolve_hermes_bin(),
+                "doctor",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            output_bytes, _ = await asyncio.wait_for(process.communicate(), timeout=30)
+        except asyncio.TimeoutError:
+            if process is not None:
+                process.kill()
+                await process.wait()
+            return "Doctor timed out after 30 seconds."
+        except OSError as exc:
+            return f"Doctor could not start: {exc}"
+
+        output = output_bytes.decode("utf-8", errors="replace").strip()
+        if len(output) > 3500:
+            output = output[:3500].rstrip() + "\n\n… Output truncated."
+        if process.returncode:
+            return f"Doctor failed (exit {process.returncode}):\n{output}"
+        return output or "Doctor completed without diagnostic output."
+
+    # Local Hermes: doctor handler
+'''
+
+
 def _migrate_doctor_handler_source(relative_path: str, source: str) -> tuple[str, bool]:
-    """Migrate the first /doctor patch to pass the resolved command as argv."""
     if relative_path != _GATEWAY_SLASH_COMMANDS_PATH:
         return source, False
-
     marker = _PREFIX + " doctor handler"
     if marker not in source:
         return source, False
-    old = '''                str(_resolve_hermes_bin()),
-                "doctor",
-'''
-    new = '''                *_resolve_hermes_bin(),
-                "doctor",
-'''
-    if old not in source:
-        if new in source:
-            return source, False
-        raise PatchMigrationError(
-            "cannot migrate doctor handler: unknown Hermes command invocation"
-        )
-    return source.replace(old, new, 1), True
+
+    _, _, anchor, replacement = next(entry for entry in _PATCHES if entry[1] == marker)
+    handler = replacement.removeprefix(anchor)
+    if handler in source:
+        return source, False
+    for legacy in (_LEGACY_DOCTOR_HANDLER, _LEGACY_DOCTOR_HANDLER.replace(
+            "*_resolve_hermes_bin()", "str(_resolve_hermes_bin())")):
+        if legacy in source:
+            return source.replace(legacy, handler, 1), True
+    raise PatchMigrationError("cannot migrate doctor handler: unknown local implementation")
 
 
 def _migrate_installed_doctor_handler() -> int:
@@ -1310,37 +1339,56 @@ class GatewayTurnPersistenceMixin:
         return _execute("version").text
 
 ''',
-        '''    async def _handle_version_command(self, event: MessageEvent) -> str:
+        r'''    async def _handle_version_command(self, event: MessageEvent) -> str:
         """Handle /version — show the running Hermes Agent version."""
         return _execute("version").text
 
     async def _handle_doctor_command(self, event: MessageEvent) -> str:
         """Handle /doctor with the read-only Hermes diagnostic command."""
+        from signal import SIGKILL
+        from tempfile import TemporaryFile
         from gateway.run import _resolve_hermes_bin
 
-        process = None
-        try:
-            process = await asyncio.create_subprocess_exec(
-                *_resolve_hermes_bin(),
-                "doctor",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-            output_bytes, _ = await asyncio.wait_for(process.communicate(), timeout=30)
-        except asyncio.TimeoutError:
-            if process is not None:
-                process.kill()
-                await process.wait()
-            return "Doctor timed out after 30 seconds."
-        except OSError as exc:
-            return f"Doctor could not start: {exc}"
+        if not (command := _resolve_hermes_bin()):
+            return "Doctor could not start: Hermes executable unavailable."
 
-        output = output_bytes.decode("utf-8", errors="replace").strip()
-        if len(output) > 3500:
-            output = output[:3500].rstrip() + "\\n\\n… Output truncated."
-        if process.returncode:
-            return f"Doctor failed (exit {process.returncode}):\\n{output}"
-        return output or "Doctor completed without diagnostic output."
+        timeout = 120
+        status = ""
+        with TemporaryFile() as report:
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    *command,
+                    "doctor",
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=report,
+                    stderr=asyncio.subprocess.STDOUT,
+                    env=dict(os.environ, PYTHONUNBUFFERED="1"),
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                return f"Doctor could not start: {exc}"
+
+            try:
+                await asyncio.wait_for(process.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                status = f"Doctor timed out after {timeout} seconds. Partial report:\n"
+            finally:
+                if process.returncode is None:
+                    try:
+                        os.killpg(process.pid, SIGKILL)
+                    except ProcessLookupError:
+                        pass  # The process group already exited.
+                    await process.wait()
+
+            # The CLI puts its findings at the end, after all diagnostic sections.
+            end = report.seek(0, os.SEEK_END)
+            report.seek(max(0, end - 14000))
+            output = report.read().decode("utf-8", errors="replace").strip()
+        if end > 14000 or len(output) > 3500:
+            output = "… Earlier output truncated.\n" + output[-3500:]
+        if not status and process.returncode:
+            status = f"Doctor exited with status {process.returncode}:\n"
+        return status + (output or "No diagnostic output.")
 
     # Local Hermes: doctor handler
 ''',

@@ -332,14 +332,19 @@ def _request_summary(report: dict) -> str:
     ok = sum(counts["ok"] for counts in sites.values())
     failed = sum(counts["failed"] for counts in sites.values())
     lines = ["Отчёт о сборе",
-             f"Ссылок на материалы рассмотрено: {report['candidate_links']}, в анализе выпуска: {report['selected_links']}.",
-             f"Уникальных адресов запрошено: {report['requested_urls']}.",
-             f"Запросов: {ok + failed}, успешных: {ok}, неуспешных: {failed}."]
+             f"Ссылок на материалы рассмотрено: {report['candidate_links']}, в анализе выпуска: {report['selected_links']}."]
+    if "last30days" in report:
+        lines.append("HTTP основного сборщика")
+    lines.append(f"Уникальных адресов запрошено: {report['requested_urls']}.")
+    lines.append(f"Запросов: {ok + failed}, успешных: {ok}, неуспешных: {failed}.")
     if sites:
         lines.append("По сайтам (успешные / неуспешные):")
         for host, counts in sorted(sites.items(), key=lambda row: (-row[1]["failed"], row[0])):
             label = "SearXNG (127.0.0.1)" if host == "127.0.0.1" else host
             lines.append(f"{label} — {counts['ok']} / {counts['failed']}")
+    if "last30days" in report:
+        statuses = ", ".join(f"{name} — {status}" for name, status in sorted(report["last30days"].items()))
+        lines.append(f"last30days (состояние источников): {statuses}. Внутренние запросы в счётчик HTTP не входят.")
     return "\n".join(lines)
 
 
@@ -381,7 +386,7 @@ def _card_text(item: dict, index: int, total: int, analysis: str = "") -> str:
         if not evidence:
             raise ValueError(f"source description unavailable for item {index}")
         scope = {"abstract": "аннотации", "repository_readme": "README проекта",
-                 "page_text": "страницы"}.get(item.get("evidence_kind"), "источника")
+                 "page_text": "страницы", "community_discussion": "обсуждения"}.get(item.get("evidence_kind"), "источника")
         description = f"По тексту {scope}: {evidence} Анализ недоступен."
     return f"{index}/{total} · {item['title']}\n{category}\n\n{description}\n\n{item['url']}\n\nОцени релевантность: 1–3"
 

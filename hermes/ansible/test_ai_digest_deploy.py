@@ -18,6 +18,15 @@ ENV = (ANSIBLE / "templates" / "hermes.env.j2").read_text()
 
 
 class DigestDeployTests(unittest.TestCase):
+    def test_cron_research_engine_uses_pinned_checkout(self):
+        import yaml
+        config = yaml.safe_load((ANSIBLE.parent / "config/vps-defaults.yml").read_text())
+        engine = config["vps_external_skills"]["last30days"]
+        self.assertRegex(engine["revision"], r"^[0-9a-f]{40}$")
+        self.assertEqual(engine["repository"], "https://github.com/mvanhorn/last30days-skill.git")
+        self.assertIn('version: "{{ vps_external_skills.last30days.revision }}"', RUNTIME)
+        self.assertIn("AI_DIGEST_LAST30DAYS_SCRIPT=", ENV)
+
     def test_repository_skills_are_copied_and_existing_paths_preserved(self):
         self.assertIn('- --include=/skills/\n', PLAYBOOK)
         self.assertIn('- --include=/skills/**\n', PLAYBOOK)

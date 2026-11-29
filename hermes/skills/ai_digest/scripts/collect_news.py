@@ -15,13 +15,16 @@ from html.parser import HTMLParser
 import http.client
 import io
 import ipaddress
+from itertools import zip_longest
 import json
 import math
 import os
 from pathlib import Path
 import re
 import socket
+import subprocess
 import sys
+import tempfile
 from threading import Lock
 import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -994,7 +997,89 @@ def _collect_searxng_x_posts(source, source_id, now, fetch, limit, max_chars, wi
     return items
 
 
+LAST30DAYS_PROVIDERS = ("reddit", "hackernews")
+LAST30DAYS_STATES = {"ok", "no-results", "partial", "rate-limited", "auth-failed", "payment-required",
+                     "unreachable", "timeout", "schema-drift", "skipped-unconfigured", "error"}
+
+
+def _last30days_export(source, now, window, max_bytes):
+    script = Path(os.environ.get("AI_DIGEST_LAST30DAYS_SCRIPT", ""))
+    if not script.is_absolute() or not script.is_file():
+        raise FileNotFoundError("last30days script missing")
+    cmd = [os.environ.get("AI_DIGEST_LAST30DAYS_PYTHON", sys.executable), "-I", "-B", str(script),
+           "--research-only", "--no-research-persistence", "--no-browser-cookies", "--emit=json", "--quick",
+           "--search=" + ",".join(LAST30DAYS_PROVIDERS), f"--days={math.ceil(window / 24)}",
+           f"--as-of={now.date().isoformat()}"]
+    if source.get("subreddits"):
+        cmd.append("--subreddits=" + ",".join(source["subreddits"]))
+    with tempfile.TemporaryDirectory() as home, tempfile.TemporaryFile() as output:
+        env = {"HOME": home, "PATH": home, "LAST30DAYS_SKIP_KEYCHAIN": "1",
+               "LAST30DAYS_SCHEDULED_RUN": "1", "FROM_BROWSER": "off", "LANG": "C.UTF-8"}
+        subprocess.run(cmd + ["--", source["query"]], cwd=home, env=env, stdin=subprocess.DEVNULL,
+                       stdout=output, stderr=subprocess.DEVNULL, timeout=60, check=True)
+        if output.tell() > max_bytes:
+            raise ValueError("last30days response too large")
+        output.seek(0)
+        return json.load(output)
+
+
+def _last30days_item(row, now, window, max_chars):
+    if not isinstance(row, dict) or row.get("source") not in LAST30DAYS_PROVIDERS:
+        return None
+    if not all(isinstance(row.get(k), str) and row[k].strip() for k in
+               ("url", "title", "summary", "published_at")):
+        return None
+    date = row["published_at"]
+    item = _item(row["title"], row["url"], _date(date), row["summary"], row["source"], now, window, max_chars)
+    if item:
+        item["evidence_kind"] = "community_discussion"
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+            item["published_at"] = None
+            item["published_date"] = date
+    return item
+
+
+def _last30days_status(reports, provider):
+    states = {report["source_status"].get(provider) for report in reports}
+    if len(states) == 1:
+        status = states.pop()
+        return status if status in LAST30DAYS_STATES else "unknown"
+    return "ok" if states <= {"ok", "no-results"} else "partial"
+
+
+def _collect_last30days(source, source_id, now, fetch, limit, max_bytes, max_chars, window, issues, stats):
+    try:
+        data = _last30days_export(source, now, window, max_bytes)
+        reports = [r["report"] for r in data["reports"]] if data.get("comparison") else [data]
+        if not reports or any(r["schema_version"] != "1.4" or not isinstance(r["results"], list) for r in reports):
+            raise ValueError("unexpected last30days export")
+        stats.update({provider: _last30days_status(reports, provider) for provider in LAST30DAYS_PROVIDERS})
+        if any(state not in {"ok", "no-results"} for state in stats.values()):
+            reason = ", ".join(f"{provider}={state}" for provider, state in stats.items())
+            issues.append({"id": source_id, "kind": "degraded", "reason": reason})
+        items = []
+        # Preserve upstream ranking and give each topic in a comparison a turn.
+        for group in zip_longest(*(r["results"] for r in reports)):
+            for row in group:
+                item = _last30days_item(row, now, window, max_chars)
+                if item:
+                    items.append(item)
+                    if len(items) == limit:
+                        return items
+        return items
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, AttributeError, TypeError) as exc:
+        status = "error"
+        if isinstance(exc, FileNotFoundError):
+            status = "unavailable"
+        elif isinstance(exc, subprocess.TimeoutExpired):
+            status = "timeout"
+        stats["engine"] = status
+        issues.append({"id": source_id, "kind": "failed", "reason": f"last30days {status} ({type(exc).__name__})"})
+        return []
+
+
 SOURCE_COLLECTORS = {
+    "last30days": _collect_last30days,
     "rss": _collect_rss,
     "arxiv": _collect_arxiv,
     "hf_papers": _collect_hf_papers,
@@ -1023,8 +1108,11 @@ def _source(source: dict, defaults: dict, now: datetime, fetch, stats=None) -> t
         mode = defaults.get("mode", "daily")
         source = {**source, "audio_only": mode in source["audio_only_modes"]}
     args = (source, source_id, now, fetch, limit, max_bytes, max_chars, window, issues)
-    items = collector(*args, stats=stats) if source.get("x_account") else collector(*args)
-    if not items and not (kind == "searxng" and issues):
+    if source.get("x_account") or kind == "last30days":
+        items = collector(*args, stats=stats if stats is not None else {})
+    else:
+        items = collector(*args)
+    if not items and not (kind in {"searxng", "last30days"} and issues):
         issues.append({"id": source_id, "kind": "empty", "reason": "no items in window"})
     for item in items:
         item.setdefault("category", source.get("category", "news"))
@@ -1077,7 +1165,7 @@ def _merge_duplicate(match: dict, item: dict) -> None:
 
 
 def _merge_duplicate_metadata(match: dict, item: dict) -> None:
-    for key in ("published_at", "listed_at", "observed_at", "last_pushed_at"):
+    for key in ("published_at", "published_date", "listed_at", "observed_at", "last_pushed_at"):
         if item.get(key) is not None:
             match[key] = item[key]
     if item.get("published_at") or item.get("listed_at") or not (
@@ -1093,7 +1181,7 @@ def _merge_duplicate_metadata(match: dict, item: dict) -> None:
 
 def _importance(item: dict, now: datetime, window_hours: int) -> float:
     curated_at = item.get("observed_at") if item.get("time_basis") == "curation_window" else None
-    published = _date(item.get("listed_at") or item.get("published_at") or curated_at)
+    published = _date(item.get("listed_at") or item.get("published_at") or item.get("published_date") or curated_at)
     age_hours = max(0, (now - published).total_seconds() / 3600) if published else window_hours
     freshness = 10 * max(0, 1 - age_hours / window_hours)
     popularity = 2 * min(6, math.log1p(max(0, item["score"])))
@@ -1231,6 +1319,8 @@ def _fetch_reddit_comments(item: dict, reddit_id: str, max_comments: int, fetch)
 
 
 def _read_article(item: dict, defaults: dict, fetch) -> None:  # noqa: S3776
+    if item.get("evidence_kind") == "community_discussion":
+        return
     parsed = urlsplit(item["url"])
     if parsed.hostname == "github.com":
         parts = parsed.path.strip("/").split("/")
@@ -1301,8 +1391,14 @@ def collect(config: dict, *, now: datetime | None = None, fetch=None,  # noqa: S
         fetch.supports_loopback_search = True
     sources = [source for source in config["sources"] if mode in source.get("modes", ["daily"])]
     source_stats = {s["id"]: {} for s in sources if s.get("x_account")}
+    research_stats = {}
+    subreddits = next((s.get("subreddits", []) for s in config["sources"] if s.get("type") == "reddit"), [])
+    for index, source in enumerate(sources):
+        if source.get("type") == "last30days":
+            sources[index] = {**source, "query": topic or source["query"], "subreddits": subreddits}
+            research_stats[source["id"]] = {}
     requests = _RequestLog(fetch)
-    raw, issues = _collect_sources(sources, defaults, now, requests, source_stats)
+    raw, issues = _collect_sources(sources, defaults, now, requests, {**source_stats, **research_stats})
     candidate_links = len({url for item in raw for url in item["urls"]})
     in_window = len(raw)
     if topic:
@@ -1327,6 +1423,7 @@ def collect(config: dict, *, now: datetime | None = None, fetch=None,  # noqa: S
     request_report = {"candidate_links": candidate_links,
                       "selected_links": len({url for item in selected for url in item["urls"]}),
                       "requested_urls": len(requests.urls), "by_host": dict(sorted(requests.by_host.items()))}
+    request_report.update(research_stats)
     return {"schema_version": 1, "mode": mode, "generated_at": now.isoformat().replace(UTC_SUFFIX, "Z"),
             "window_hours": defaults["window_hours"], "limit": limit, "topic": topic or None,
             "items": selected, "source_stats": source_stats, "selection": selection,
