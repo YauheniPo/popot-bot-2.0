@@ -1,4 +1,4 @@
 ansible-core>=2.22.0,<2.23
-PyYAML>=6.0.3,<7
+PyYAML>=6.0.4,<7
 pytest>=9.2.0,<10
 fastapi>=0.165.0,<0.166
