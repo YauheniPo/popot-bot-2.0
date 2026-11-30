@@ -39,11 +39,14 @@ class CollectNewsTests(unittest.TestCase):
         payload = {"schema_version": "1.4", "results": rows,
                    "source_status": {"hackernews": "ok", "reddit": "unreachable"}}
         cfg = {"version": 1, "sources": [{"id": "last30days", "type": "last30days",
-                                          "query": "default topic"}]}
+                                          "query": "default topic"},
+                                         {"id": "reddit", "type": "reddit", "modes": ["weekly"],
+                                          "subreddits": ["LocalLLaMA", "MachineLearning"]}]}
         with tempfile.TemporaryDirectory() as tmp:
             engine = Path(tmp) / "engine.py"
             engine.write_text("import os, sys\n"
                               "assert sys.argv[-2:] == ['--', 'Codex']\n"
+                              "assert '--subreddits=LocalLLaMA,MachineLearning' in sys.argv\n"
                               "assert '--days=1' in sys.argv and '--search=reddit,hackernews' in sys.argv\n"
                               "assert '--no-browser-cookies' in sys.argv and '--research-only' in sys.argv\n"
                               "assert os.path.samefile(os.getcwd(), os.environ['HOME']) and 'TEST_SECRET' not in os.environ\n"
@@ -73,6 +76,44 @@ class CollectNewsTests(unittest.TestCase):
         self.assertFalse(items)
         self.assertEqual(stats, {"hackernews": "ok", "reddit": "partial"})
         self.assertEqual(issues[0]["kind"], "degraded")
+
+    def test_last30days_comparison_skips_invalid_rows_before_applying_source_limit(self):
+        from collect_news import _source
+        def row(title):
+            return {"title": title, "source": "reddit", "url": "https://reddit.com/r/test/" + title,
+                    "summary": "Community discussion", "published_at": "2026-09-25"}
+        def report(rows):
+            return {"report": {"schema_version": "1.4", "source_status": {"reddit": "ok", "hackernews": "ok"},
+                               "results": rows}}
+
+        payload = {"comparison": True, "reports": [
+            report([dict(row("unknown"), source="other"), row("first"), row("later")]),
+            report([dict(row("missing"), summary=" "), row("second")])]}
+        source = {"id": "last30days", "type": "last30days", "query": "AI", "max_items": 2}
+        with patch("collect_news._last30days_export", return_value=payload):
+            items, issues = _source(source, {}, NOW, None)
+        self.assertEqual([item["title"] for item in items], ["first", "second"])
+        self.assertEqual(issues, [])
+
+    def test_last30days_rejects_an_incompatible_report_or_oversized_export(self):
+        from collect_news import _source
+        source = {"id": "last30days", "type": "last30days", "query": "AI"}
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = Path(tmp) / "engine.py"
+            with patch.dict("os.environ", AI_DIGEST_LAST30DAYS_SCRIPT=str(engine),
+                            AI_DIGEST_LAST30DAYS_PYTHON=sys.executable):
+                for case, output in (("unsupported schema", {"schema_version": "1.3", "results": []}),
+                                     ("oversized", {"schema_version": "1.4", "results": [],
+                                                    "source_status": {"reddit": "ok", "hackernews": "ok"},
+                                                    "padding": "x" * 256})):
+                    with self.subTest(case=case):
+                        engine.write_text("print(" + repr(json.dumps(output)) + ")")
+                        stats = {}
+                        items, issues = _source(source, {"max_response_bytes": 256}, NOW, None, stats)
+                        self.assertEqual(items, [])
+                        self.assertEqual(stats, {"engine": "error"})
+                        self.assertEqual(issues, [{"id": "last30days", "kind": "failed",
+                                                   "reason": "last30days error (ValueError)"}])
 
     def test_last30days_timeout_does_not_interrupt_other_sources(self):
         import subprocess
