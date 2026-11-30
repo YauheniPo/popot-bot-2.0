@@ -5,6 +5,7 @@ import asyncio
 import copy
 import errno
 import importlib.util
+import inspect
 import os
 import sys
 from pathlib import Path
@@ -608,6 +609,83 @@ class FallbackIntegrationTests(unittest.TestCase):
         self.assertTrue(agent._provider_fallback_active)
         self.assertEqual(resolver.call_count, 2)
         self.assertIn('using backup-b via nous', ns['_buffer_fallback_notice'].call_args.args[1])
+
+    def test_stream_repetition_after_rate_limit_restarts_once_with_completed_tool_history(self):
+        # Start at the cursor left by the primary's 429. Execute the pinned response
+        # check, continuation cleanup and restart helper with provider I/O isolated.
+        native_truncation = mock.Mock(return_value=SimpleNamespace(
+            action='return', result={'error': 'stream stopped'}, messages=[], retry_count=1,
+            compression_attempts=1, length_continue_retries=1, truncated_response_parts=[],
+            truncated_tool_call_retries=0))
+        ns = dict(time=time, ResponseCheckVerdict=SimpleNamespace,
+                  FailoverReason=SimpleNamespace(incomplete_response='incomplete_response'),
+                  recover_from_truncation=native_truncation,
+                  stop_thinking_spinner=lambda *args: None,
+                  _derive_finish_reason=lambda agent, response, messages: 'length',
+                  _sync_failover_system_message=lambda agent, *args: agent.model)
+        for path, name in [('agent/conversation_loop.py', '_arm_fallback_restart'),
+                           ('agent/turn_truncation.py', 'collapse_continuation_trail'),
+                           ('agent/turn_response_check.py', 'check_api_response')]:
+            tree = ast.parse(self.patched(path))
+            fn = next(node for node in tree.body if getattr(node, 'name', '') == name)
+            exec('from __future__ import annotations\n' + ast.unparse(fn), ns)
+        self.enterContext(mock.patch.dict(sys.modules, {
+            'agent.conversation_loop': SimpleNamespace(_arm_fallback_restart=ns['_arm_fallback_restart'],
+                                                       _join_truncated_parts=lambda parts: ''.join(p for p, _ in parts)),
+            'agent.turn_truncation': SimpleNamespace(collapse_continuation_trail=ns['collapse_continuation_trail']),
+            'agent.turn_recovery': SimpleNamespace(validate_response_shape=lambda *args: (False, [])),
+            'hermes_cli.observability.shared_metrics_harness': SimpleNamespace(record_reply_finish=mock.Mock()),
+        }))
+        agent = SimpleNamespace(model='first-backup', _fallback_index=1, quiet_mode=True,
+                                verbose_logging=False, _interrupt_requested=False, _strip_think_blocks=str.strip,
+                                _fallback_chain=['first-backup', 'second-backup', 'third-backup'])
+
+        def activate(reason):
+            agent.model = agent._fallback_chain[agent._fallback_index]
+            agent._fallback_index += 1
+            return True
+
+        agent._try_activate_fallback = mock.Mock(side_effect=activate)
+        history = [{'role': 'user', 'content': 'Check the service'},
+                   {'role': 'assistant', 'tool_calls': [{'id': 'completed'}]},
+                   {'role': 'tool', 'tool_call_id': 'completed', 'content': 'already checked'}]
+        messages = history + [
+            {'role': 'assistant', 'content': 'partial', '_length_continuation_fragment': True},
+            {'role': 'user', 'content': 'continue', '_length_continuation_nudge': True}]
+
+        def check(turn_id, *, runaway=True):
+            retry = SimpleNamespace(restart_with_rebuilt_messages=False)
+            response = SimpleNamespace(_runaway_repetition=runaway, tool_calls=[{'id': 'unfinished'}])
+            kwargs = dict.fromkeys(inspect.signature(ns['check_api_response']).parameters)
+            kwargs.pop('agent')
+            kwargs.update(response=response, _retry=retry, api_start_time=0, messages=messages,
+                          current_turn_user_idx=0, turn_id=turn_id, api_messages=list(messages),
+                          retry_count=1, compression_attempts=1, truncated_tool_call_retries=1,
+                          length_continue_retries=1, truncated_response_parts=[('partial', False)])
+            return ns['check_api_response'](agent, **kwargs), retry
+
+        result, retry = check('turn-1')
+        self.assertEqual(result.action, 'break')
+        self.assertTrue(retry.restart_with_rebuilt_messages)
+        self.assertEqual(result.active_system_prompt, 'second-backup')
+        self.assertEqual(result.messages, history)
+        self.assertEqual(result.truncated_response_parts, [])
+        self.assertEqual((result.length_continue_retries, result.truncated_tool_call_retries), (0, 0))
+        self.assertEqual(check('turn-1')[0].action, 'return')
+        self.assertEqual(check('turn-2', runaway=False)[0].action, 'return')
+        agent._interrupt_requested = True
+        self.assertEqual(check('turn-2')[0].action, 'return')
+        agent._interrupt_requested = False
+        agent._try_activate_fallback.assert_called_once_with(reason='incomplete_response')
+        self.assertEqual(check('turn-2')[0].active_system_prompt, 'third-backup')
+        self.assertEqual(check('turn-3')[0].action, 'return')
+        self.assertEqual(agent._try_activate_fallback.call_count, 2)
+        agent._fallback_chain.append('unavailable')
+        agent._try_activate_fallback.side_effect = None
+        agent._try_activate_fallback.return_value = False
+        result, retry = check('turn-4')
+        self.assertEqual(result.result, {'error': 'stream stopped'})
+        self.assertFalse(retry.restart_with_rebuilt_messages)
 
     def test_chat_edit_refreshes_cached_chain_during_cooldown_without_replaying_turn(self):
         tree = ast.parse(self.patched('gateway/run_config_loaders.py'))

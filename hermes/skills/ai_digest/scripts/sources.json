@@ -15,6 +15,7 @@
     "weekly": {"window_hours": 168, "limit": 10}
   },
   "sources": [
+    {"id": "last30days", "type": "last30days", "query": "AI coding agents", "max_items": 8, "modes": ["daily", "weekly"]},
     {"id": "hackernews", "type": "hackernews", "max_items": 10, "max_comments": 5},
     {"id": "reddit", "type": "reddit", "subreddits": ["MachineLearning", "LocalLLaMA", "programming"], "max_items": 10,
       "search_fallback": {"query": "site:reddit.com/r/{subreddit}"}},

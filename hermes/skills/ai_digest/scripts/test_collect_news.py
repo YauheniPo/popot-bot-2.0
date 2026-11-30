@@ -30,6 +30,110 @@ NOW = datetime(2026, 9, 25, 12, tzinfo=timezone.utc)
 
 
 class CollectNewsTests(unittest.TestCase):
+    def test_last30days_search_uses_cron_topic_window_and_reports_partial_coverage(self):
+        from feedback import _request_summary
+        rows = [{"title": "Codex discussion", "summary": "Community experience with Codex",
+                 "published_at": date, "source": "hackernews",
+                 "url": f"https://news.ycombinator.com/item?id={n}"}
+                for n, date in enumerate(["2026-09-25", "2026-09-23"])]
+        payload = {"schema_version": "1.4", "results": rows,
+                   "source_status": {"hackernews": "ok", "reddit": "unreachable"}}
+        cfg = {"version": 1, "sources": [{"id": "last30days", "type": "last30days",
+                                          "query": "default topic"},
+                                         {"id": "reddit", "type": "reddit", "modes": ["weekly"],
+                                          "subreddits": ["LocalLLaMA", "MachineLearning"]}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = Path(tmp) / "engine.py"
+            engine.write_text("import os, sys\n"
+                              "assert sys.argv[-2:] == ['--', 'Codex']\n"
+                              "assert '--subreddits=LocalLLaMA,MachineLearning' in sys.argv\n"
+                              "assert '--days=1' in sys.argv and '--search=reddit,hackernews' in sys.argv\n"
+                              "assert '--no-browser-cookies' in sys.argv and '--research-only' in sys.argv\n"
+                              "assert os.path.samefile(os.getcwd(), os.environ['HOME']) and 'TEST_SECRET' not in os.environ\n"
+                              + "print(" + repr(json.dumps(payload)) + ")")
+            with patch.dict("os.environ", AI_DIGEST_LAST30DAYS_SCRIPT=str(engine),
+                            AI_DIGEST_LAST30DAYS_PYTHON=sys.executable, TEST_SECRET="sentinel"):
+                result = collect(cfg, now=NOW, topic="Codex", fetch=lambda *_: self.fail("unexpected fetch"))
+        self.assertEqual(len(result["items"]), 1)
+        item = result["items"][0]
+        self.assertEqual(item["source_ids"], ["hackernews"])
+        self.assertEqual(item["published_date"], "2026-09-25")
+        self.assertFalse(item.get("published_at"))
+        self.assertFalse(item["full_text_available"])
+        self.assertEqual(result["request_report"]["last30days"], payload["source_status"])
+        self.assertIn("unreachable", _request_summary(result["request_report"]))
+
+    def test_last30days_comparison_distinguishes_clean_empty_from_partial_failure(self):
+        from collect_news import _source
+        def report(hn, reddit):
+            return {"report": {"schema_version": "1.4", "source_status": {"hackernews": hn, "reddit": reddit},
+                               "results": []}}
+        payload = {"comparison": True, "reports": [report("ok", "unreachable"), report("no-results", "ok")]}
+        cfg = {"id": "last30days", "type": "last30days", "query": "Codex vs Claude"}
+        stats = {}
+        with patch("collect_news._last30days_export", return_value=payload):
+            items, issues = _source(cfg, {}, NOW, None, stats)
+        self.assertFalse(items)
+        self.assertEqual(stats, {"hackernews": "ok", "reddit": "partial"})
+        self.assertEqual(issues[0]["kind"], "degraded")
+
+    def test_last30days_comparison_skips_invalid_rows_before_applying_source_limit(self):
+        from collect_news import _source
+        def row(title):
+            return {"title": title, "source": "reddit", "url": "https://reddit.com/r/test/" + title,
+                    "summary": "Community discussion", "published_at": "2026-09-25"}
+        def report(rows):
+            return {"report": {"schema_version": "1.4", "source_status": {"reddit": "ok", "hackernews": "ok"},
+                               "results": rows}}
+
+        payload = {"comparison": True, "reports": [
+            report([dict(row("unknown"), source="other"), row("first"), row("later")]),
+            report([dict(row("missing"), summary=" "), row("second")])]}
+        source = {"id": "last30days", "type": "last30days", "query": "AI", "max_items": 2}
+        with patch("collect_news._last30days_export", return_value=payload):
+            items, issues = _source(source, {}, NOW, None)
+        self.assertEqual([item["title"] for item in items], ["first", "second"])
+        self.assertEqual(issues, [])
+
+    def test_last30days_rejects_an_incompatible_report_or_oversized_export(self):
+        from collect_news import _source
+        source = {"id": "last30days", "type": "last30days", "query": "AI"}
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = Path(tmp) / "engine.py"
+            with patch.dict("os.environ", AI_DIGEST_LAST30DAYS_SCRIPT=str(engine),
+                            AI_DIGEST_LAST30DAYS_PYTHON=sys.executable):
+                for case, output in (("unsupported schema", {"schema_version": "1.3", "results": []}),
+                                     ("oversized", {"schema_version": "1.4", "results": [],
+                                                    "source_status": {"reddit": "ok", "hackernews": "ok"},
+                                                    "padding": "x" * 256})):
+                    with self.subTest(case=case):
+                        engine.write_text("print(" + repr(json.dumps(output)) + ")")
+                        stats = {}
+                        items, issues = _source(source, {"max_response_bytes": 256}, NOW, None, stats)
+                        self.assertEqual(items, [])
+                        self.assertEqual(stats, {"engine": "error"})
+                        self.assertEqual(issues, [{"id": "last30days", "kind": "failed",
+                                                   "reason": "last30days error (ValueError)"}])
+
+    def test_last30days_timeout_does_not_interrupt_other_sources(self):
+        import subprocess
+        cfg = {"version": 1, "sources": [{"id": "last30days", "type": "last30days", "query": "AI"},
+                                         {"id": "feed", "type": "rss", "url": "https://example.test/feed"}]}
+        feed = b"""<rss><channel><item><title>News</title><link>https://example.test/news</link>
+          <pubDate>Fri, 25 Sep 2026 11:00:00 GMT</pubDate><description>News item</description>
+          </item></channel></rss>"""
+        with patch("collect_news._last30days_export", side_effect=subprocess.TimeoutExpired("engine", 60)):
+            result = collect(cfg, now=NOW, fetch=lambda *_: feed)
+        self.assertEqual(result["request_report"]["last30days"], {"engine": "timeout"})
+        self.assertEqual(result["items"][0]["source_ids"], ["feed"])
+
+    def test_last30days_missing_engine_is_visible_in_request_report(self):
+        cfg = {"version": 1, "sources": [{"id": "last30days", "type": "last30days", "query": "AI"}]}
+        with patch.dict("os.environ", AI_DIGEST_LAST30DAYS_SCRIPT="/missing/engine.py"):
+            result = collect(cfg, now=NOW)
+        self.assertEqual(result["request_report"]["last30days"]["engine"], "unavailable")
+        self.assertEqual(result["source_issues"][0]["kind"], "failed")
+
     def test_run_counts_source_and_article_requests_separately_from_news_links(self):
         url = "https://feeds.test/rss?key=private"
         cfg = {"version": 1, "sources": [{"id": name, "type": "rss", "url": url}

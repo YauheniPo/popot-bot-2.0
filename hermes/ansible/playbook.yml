@@ -118,6 +118,10 @@
           - vps_hermes.config is mapping
           - vps_hermes.config.managed_overlay is mapping
           - vps_external_skills is mapping
+          - vps_external_skills.last30days.repository == 'https://github.com/mvanhorn/last30days-skill.git'
+          - vps_external_skills.last30days.revision is match('^[0-9a-f]{40}$')
+          - vps_external_skills.last30days.checkout_dir == '/opt/hermes-external-skills/last30days'
+          - vps_external_skills.last30days.checkout_dir != vps_external_skills.matt_pocock_engineering.checkout_dir
           - vps_external_skills.matt_pocock_engineering is mapping
           - vps_external_skills.matt_pocock_engineering.enabled is boolean
           - vps_external_skills.matt_pocock_engineering.repository == 'https://github.com/mattpocock/skills.git'

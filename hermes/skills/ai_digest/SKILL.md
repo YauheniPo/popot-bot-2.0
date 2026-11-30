@@ -23,7 +23,8 @@ that a message was delivered: Hermes cron records that separately.
    Use `--mode daily` for the daily news/release digest (the default) or
    `--mode weekly` for the weekly research, podcast and benchmark digest, as
    requested by the saved job prompt. Use the mode defaults unless that prompt
-   explicitly supplies `--window-hours`, `--limit`, or `--topic`.
+   explicitly supplies `--window-hours` or `--limit`. If the job requests a
+   specific subject, pass the subject as one quoted `--topic` argument.
    Accept only integer window 1–720 hours and limit 1–20. The command prints the
    absolute raw JSON path on its last stdout line. Exit `3` means no suitable
    fresh material; exit `2` or another nonzero exit means failure. On a nonzero exit,
@@ -56,6 +57,8 @@ that a message was delivered: Hermes cron records that separately.
    article or README was read; use only the retained source description.
    For `evidence_kind=page_text`, treat the evidence as an excerpt from the
    page, not as verified complete article text.
+   For `evidence_kind=community_discussion`, attribute the excerpt to the named
+   community. If only `published_date` is present, report the day without a time.
    For `evidence_kind=x_post`, attribute the original post to `primary_source`
    and use the verified post excerpt. Use `source_stats` to describe X search
    coverage. Zero verified posts only describes this search window.

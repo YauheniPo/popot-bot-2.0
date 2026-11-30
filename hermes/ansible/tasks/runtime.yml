@@ -82,16 +82,35 @@
     state: present
     update_cache: true
     cache_valid_time: 3600
-  when: vps_external_skills.matt_pocock_engineering.enabled | bool
 
 - name: Create the root-owned external Hermes skills directory
   ansible.builtin.file:
-    path: "{{ vps_external_skills.matt_pocock_engineering.checkout_dir | dirname }}"
+    path: /opt/hermes-external-skills
     state: directory
     owner: root
     group: "{{ hermes_user }}"
     mode: "0750"
-  when: vps_external_skills.matt_pocock_engineering.enabled | bool
+
+- name: Install pinned last30days for AI digest research
+  ansible.builtin.git:
+    repo: "{{ vps_external_skills.last30days.repository }}"
+    dest: "{{ vps_external_skills.last30days.checkout_dir }}"
+    version: "{{ vps_external_skills.last30days.revision }}"
+    force: false
+  environment:
+    GIT_TERMINAL_PROMPT: "0"
+
+- name: Verify the last30days digest CLI with the system Python
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -B
+      - "{{ vps_external_skills.last30days.checkout_dir }}/skills/last30days/scripts/last30days.py"
+      - --help
+  become: true
+  become_user: "{{ hermes_user }}"
+  changed_when: false
 
 - name: Install pinned Matt Pocock engineering skills for Hermes
   ansible.builtin.git:

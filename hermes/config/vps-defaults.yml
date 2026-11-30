@@ -256,6 +256,10 @@ vps_hermes:
 # Pinning a commit makes a deploy repeatable and keeps a later upstream change
 # from silently changing the instructions available to the agent.
 vps_external_skills:
+  last30days:
+    repository: https://github.com/mvanhorn/last30days-skill.git
+    revision: "2107c767942af0e3b15c387f6ef3509179c5e91d"
+    checkout_dir: /opt/hermes-external-skills/last30days
   matt_pocock_engineering:
     enabled: true
     repository: https://github.com/mattpocock/skills.git
@@ -329,7 +333,7 @@ vps_runtime:
     # Native Telegram delegation, not separate Workspace/tmux workers.
     # This caps each batch and the number of async units, NOT a global
     # host-wide worker count. Instructions prohibit overlapping batches.
-    delegation.max_concurrent_children: 2
+    delegation.max_concurrent_children: 5
     delegation.max_spawn_depth: 1
     delegation.max_iterations: 150
     delegation.child_timeout_seconds: 900

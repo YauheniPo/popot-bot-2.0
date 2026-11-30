@@ -35,6 +35,7 @@ class DigestRun:
                 "For this execution run python3 " + shlex.quote(str(self.collector))
                 + " --run-id " + self.run_id + " --state-dir " + shlex.quote(str(self.state))
                 + " with the requested --mode and limits from sources.json. "
+                "If the saved job requests a specific subject, pass that subject as one --topic argument. "
                 "The collector already excludes previously delivered stories and selects daily items using "
                 "verified primary sources and the owner's ratings. Use its final items unchanged, "
                 "even if fewer than requested. Do not read feedback again or add manual "
