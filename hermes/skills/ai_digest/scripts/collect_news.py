@@ -1047,6 +1047,20 @@ def _last30days_status(reports, provider):
     return "ok" if states <= {"ok", "no-results"} else "partial"
 
 
+def _last30days_items(reports, now, window, max_chars, limit):
+    items = []
+    # Preserve upstream ranking and give each topic in a comparison a turn.
+    for group in zip_longest(*(r["results"] for r in reports)):
+        for row in group:
+            item = _last30days_item(row, now, window, max_chars)
+            if not item:
+                continue
+            items.append(item)
+            if len(items) == limit:
+                return items
+    return items
+
+
 def _collect_last30days(source, source_id, now, fetch, limit, max_bytes, max_chars, window, issues, stats):
     try:
         data = _last30days_export(source, now, window, max_bytes)
@@ -1057,16 +1071,7 @@ def _collect_last30days(source, source_id, now, fetch, limit, max_bytes, max_cha
         if any(state not in {"ok", "no-results"} for state in stats.values()):
             reason = ", ".join(f"{provider}={state}" for provider, state in stats.items())
             issues.append({"id": source_id, "kind": "degraded", "reason": reason})
-        items = []
-        # Preserve upstream ranking and give each topic in a comparison a turn.
-        for group in zip_longest(*(r["results"] for r in reports)):
-            for row in group:
-                item = _last30days_item(row, now, window, max_chars)
-                if item:
-                    items.append(item)
-                    if len(items) == limit:
-                        return items
-        return items
+        return _last30days_items(reports, now, window, max_chars, limit)
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, AttributeError, TypeError) as exc:
         status = "error"
         if isinstance(exc, FileNotFoundError):

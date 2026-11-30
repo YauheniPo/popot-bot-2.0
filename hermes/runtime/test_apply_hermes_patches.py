@@ -926,8 +926,9 @@ class ApplyHermesPatchesTests(unittest.TestCase):
                 else:
                     with self.assertRaises(asyncio.CancelledError):
                         self.run_doctor_handler(script, interrupt)
+                pid = int(ready.read_text())
                 with self.assertRaises(ProcessLookupError):
-                    os.kill(int(ready.read_text()), 0)
+                    os.kill(pid, 0)
 
     def test_doctor_migrates_both_installed_handlers_without_patch_metadata(self):
         path, _, anchor, new = next(entry for entry in apply_hermes_patches._PATCHES
@@ -937,8 +938,9 @@ class ApplyHermesPatchesTests(unittest.TestCase):
         for legacy in (previous, previous.replace("*_resolve_hermes_bin()", "str(_resolve_hermes_bin())")):
             self.assertEqual(migrate(path, anchor + legacy), (new, True))
         self.assertEqual(migrate(path, new), (new, False))
+        modified_handler = anchor + previous.replace("timeout=30", "timeout=31")
         with self.assertRaises(apply_hermes_patches.PatchMigrationError):
-            migrate(path, anchor + previous.replace("timeout=30", "timeout=31"))
+            migrate(path, modified_handler)
 
     def test_telegram_usage_ranking_preserves_pins_and_refreshes_the_menu(self) -> None:
         patches = {
