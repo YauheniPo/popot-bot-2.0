@@ -2083,6 +2083,35 @@ _PATCHES.extend([
 ''',
     ),
     (
+        "agent/turn_response_check.py", _PREFIX + " bounded stream repetition fallback",
+        '    if finish_reason == "length":\n        _tv = recover_from_truncation(',
+        '''    if finish_reason == "length":
+        # Local Hermes: bounded stream repetition fallback
+        if (
+            getattr(response, "_runaway_repetition", False) is True
+            and not agent._interrupt_requested
+            and getattr(agent, "_repetition_fallback_turn_id", None) != turn_id
+            and agent._fallback_index < len(agent._fallback_chain)
+            and agent._try_activate_fallback(reason=FailoverReason.incomplete_response)
+        ):
+            from agent.conversation_loop import _arm_fallback_restart
+            from agent.turn_truncation import collapse_continuation_trail
+
+            agent._repetition_fallback_turn_id = turn_id
+            if length_continue_retries:
+                # Empty parts discard the interrupted reply while retaining completed tools.
+                collapse_continuation_trail(agent, messages, current_turn_user_idx,
+                                            finish_reason=finish_reason, parts=[])
+            length_continue_retries = truncated_tool_call_retries = 0
+            truncated_response_parts = []
+            agent._ephemeral_reasoning_off = False
+            agent._ephemeral_max_output_tokens = None
+            active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
+            retry_count = compression_attempts = 0
+            return _verdict("break")
+        _tv = recover_from_truncation(''',
+    ),
+    (
         "agent/turn_recovery.py", _PREFIX + " eager fallback after fallback 429",
         '''        pool_may_recover = (
             False if _is_upstream else _ra()._pool_may_recover_from_rate_limit(agent._credential_pool)
