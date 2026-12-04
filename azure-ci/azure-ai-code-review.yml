@@ -63,8 +63,7 @@ parameters:
   - name: model
     displayName: Direct reviewer model
     type: string
-    default: cohere/north-mini-code:free
-    # Free OpenRouter route; every run must pass the live JSON preflight.
+    default: nvidia/nemotron-3.5-super-vl:free
 
   - name: provider
     displayName: Direct reviewer provider

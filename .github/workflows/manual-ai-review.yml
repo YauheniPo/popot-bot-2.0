@@ -33,13 +33,12 @@ on:
       model:
         description: Model for the direct reviewer
         required: true
-        default: cohere/north-mini-code:free
-        # Free OpenRouter route; every run must pass the live JSON preflight.
+        default: deepseek-v4.1-flash
         type: string
       provider:
         description: Provider for the direct reviewer
         required: true
-        default: openrouter
+        default: ollama-cloud
         type: choice
         options:
           - ollama-cloud
@@ -322,8 +321,8 @@ jobs:
         with:
           model: ${{ inputs.model }}
           provider: ${{ inputs.provider }}
-          fallback_model: ${{ vars.DIRECT_REVIEW_FALLBACK_MODEL || 'reflection/beam-1.0-501b-a23b:free' }}
-          fallback_provider: ${{ vars.DIRECT_REVIEW_FALLBACK_PROVIDER || 'nous' }}
+          fallback_model: ${{ vars.DIRECT_REVIEW_FALLBACK_MODEL || 'nvidia/nemotron-3.5-super-vl:free' }}
+          fallback_provider: ${{ vars.DIRECT_REVIEW_FALLBACK_PROVIDER || 'openrouter' }}
           base_sha: ${{ steps.context.outputs.base_sha }}
           head_sha: ${{ steps.context.outputs.head_sha }}
           pr_number: ${{ steps.context.outputs.pr_number }}
