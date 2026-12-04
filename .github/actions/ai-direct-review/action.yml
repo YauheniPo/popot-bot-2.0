@@ -44,11 +44,11 @@ inputs:
   fallback_model:
     description: "Fallback model"
     required: false
-    default: "reflection/beam-1.0-501b-a23b:free"
+    default: "nvidia/nemotron-3.5-super-vl:free"
   fallback_provider:
     description: "Fallback provider"
     required: false
-    default: "nous"
+    default: "openrouter"
   rpm:
     description: "Requests per minute limit"
     required: false

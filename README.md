@@ -248,17 +248,23 @@ identity variables or credentials are required. Each publishes its own PR
 summary and inline findings. The Observable reviewer never resolves or replies
 to other reviewers' threads, so it cannot mutate their review discussions.
 
-The workflow defaults and current repository Variables are:
+The GitHub workflow defaults are:
 
 | Reviewer | Primary | Fallback |
 | --- | --- | --- |
-| Direct API | `openrouter / cohere/north-mini-code:free` | `nous / reflection/beam-1.0-501b-a23b:free` |
+| Direct API | `ollama-cloud / deepseek-v4.1-flash` | `openrouter / nvidia/nemotron-3.5-super-vl:free` |
 | Claude Code | `ollama-cloud / deepseek-v4.1-flash:cloud` | `nous / poolside/laguna-s-2.1:free` |
 | Observable | `openrouter / cohere/north-mini-code:free` | `nous / poolside/laguna-s-2.1:free` |
 
 Repository Actions variables override these YAML defaults; update both when
 retiring a route.
-The Direct API uses a free OpenRouter primary and a Nous `reflection/beam-1.0-501b-a23b:free` fallback. The former NVIDIA NIM and Nous `poolside/laguna-s-2.1:free` routes failed live JSON preflight with HTTP 404; Nous `stepfun/step-3.7-flash:free` and `upstage/solar-mini4:free` returned HTTP 400. The Reflection fallback passed live JSON preflight and completed a review in [run 41595498559](https://github.com/YauheniPo/popot-bot-2.0/actions/runs/41595498559). Set the `DIRECT_REVIEW_*` repository Variables to match these defaults. Historically, a full review of PR #70 at
+The Direct API uses the same primary model as the managed Hermes deployment.
+It uses the Ollama Cloud API model ID `deepseek-v4.1-flash` and checks the free
+Nemotron route on OpenRouter as a fallback. When Ollama returned HTTP 429,
+Nemotron completed the review of the AI Digest change in
+[run 47326358863](https://github.com/YauheniPo/popot-bot-2.0/actions/runs/47326358863).
+Set the `DIRECT_REVIEW_*` repository Variables to match these defaults.
+Historically, a full review of PR #70 at
 `ad4a03b` validated both chunks and all 14 eligible files in 112.9 provider seconds
 in [run 37979872334](https://github.com/YauheniPo/popot-bot-2.0/actions/runs/37979872334).
 Its Nous fallback completed a full review in
@@ -419,10 +425,10 @@ Failed validation logs an allow-listed reason such as `invalid_review_keys`,
 Provider text, credentials, source contents and arbitrary exception messages
 are never included in these diagnostics.
 
-Manual GitHub review and the Azure launcher use the same
-direct reviewer. Their `provider` and `model` come from run inputs, including
-the defaults displayed in the launch form. Set both there; changing the PR's
-`DIRECT_REVIEW_MODEL` repository variable does not change that form's default.
+Manual GitHub review and the Azure launcher use the same direct reviewer and
+each launch form defines its own `provider` and `model` defaults. Azure defaults
+to `openrouter / nvidia/nemotron-3.5-super-vl:free`. To override a launch form's
+defaults for a run, set both inputs in that form.
 The direct reviewer uses `DIRECT_REVIEW_MODEL` for every supported provider.
 The model validated by preflight is passed to the review step automatically.
 

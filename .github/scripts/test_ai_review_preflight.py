@@ -231,16 +231,12 @@ class OllamaReviewTest(unittest.TestCase):
         automatic = yaml.load((root / '.github/workflows/pr-ai-review.yml').read_text(), Loader=yaml.BaseLoader)
         manual = yaml.load((root / '.github/workflows/manual-ai-review.yml').read_text(), Loader=yaml.BaseLoader)
         approved = yaml.load((root / '.github/workflows/owner-approved-ai-review.yml').read_text(), Loader=yaml.BaseLoader)
-        azure = yaml.load((root / 'azure-ci/azure-ai-code-review.yml').read_text(), Loader=yaml.BaseLoader)
         defaults = {key: value.rsplit("'", 2)[1] for key, value in automatic['env'].items()
                     if key.startswith(('DIRECT_REVIEW_', 'CLAUDE_REVIEW_')) and "'" in value}
-        self.assertEqual(
-            (defaults['DIRECT_REVIEW_FALLBACK_PROVIDER'], defaults['DIRECT_REVIEW_FALLBACK_MODEL']),
-            ('nous', 'reflection/beam-1.0-501b-a23b:free'),
-        )
         direct_action = yaml.safe_load((root / '.github/actions/ai-direct-review/action.yml').read_text())
-        self.assertEqual(direct_action['inputs']['fallback_provider']['default'], 'nous')
-        self.assertEqual(direct_action['inputs']['fallback_model']['default'], 'reflection/beam-1.0-501b-a23b:free')
+        for field in ('provider', 'model'):
+            self.assertEqual(direct_action['inputs'][f'fallback_{field}']['default'],
+                             defaults[f'DIRECT_REVIEW_FALLBACK_{field.upper()}'])
         for engine in ('DIRECT', 'CLAUDE'):
             with self.subTest(engine=engine):
                 primary_provider = defaults[engine + '_REVIEW_PROVIDER']
@@ -262,12 +258,10 @@ class OllamaReviewTest(unittest.TestCase):
         for setting in ('DIRECT_REVIEW_FALLBACK_MODEL', 'DIRECT_REVIEW_FALLBACK_PROVIDER'):
             self.assertEqual(approved_probe['env'][setting], automatic['env'][setting])
         manual_inputs = manual['on']['workflow_dispatch']['inputs']
-        azure_parameters = {entry['name']: entry for entry in azure['parameters']}
         for parameter, setting in (('provider', 'DIRECT_REVIEW_PROVIDER'), ('model', 'DIRECT_REVIEW_MODEL')):
             with self.subTest(parameter=parameter):
                 self.assertEqual(approved_probe['env'][setting], automatic['env'][setting])
                 self.assertEqual(manual_inputs[parameter]['default'], defaults[setting])
-                self.assertEqual(azure_parameters[parameter]['default'], defaults[setting])
 
     def test_manual_review_passes_configured_fallback_model_and_provider(self):
         root = Path(__file__).resolve().parents[2]
