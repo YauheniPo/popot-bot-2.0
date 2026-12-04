@@ -47,6 +47,8 @@ class SelectDailyTests(unittest.TestCase):
         payload = json.loads(run.call_args.kwargs["input"])
         self.assertEqual(len(payload["examples"]), 2)
         self.assertEqual(payload["examples"][0]["rating"], 3)
+        self.assertEqual(payload["candidates"][1]["primary_source"], "OpenAI Codex")
+        self.assertNotIn("primary_source", payload["candidates"][0])
         self.assertTrue(run.call_args.kwargs["check"])
 
     def test_invalid_selection_ids_fall_back_to_local_order(self):
