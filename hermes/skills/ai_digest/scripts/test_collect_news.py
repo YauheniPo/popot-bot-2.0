@@ -16,7 +16,7 @@ import threading
 import unittest
 from unittest.mock import patch, MagicMock
 from urllib.error import URLError
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -172,16 +172,50 @@ class CollectNewsTests(unittest.TestCase):
                     "title": "Unrelated"}, {"url": url + "?lang=en", "title": "Codex release"}]
         source = {"id": "tibo", "type": "searxng", "query": "Codex", "max_items": 1,
                   "x_account": "thsottiaux"}
+        queries = []
+
         def fetch(address, size):
             if address.startswith("https://publish.twitter.com/oembed?"):
                 return json.dumps({"author_url": "https://x.com/thsottiaux",
                                    "html": "<blockquote><p>Codex release notes</p></blockquote>"}).encode()
+            queries.extend(parse_qs(urlsplit(address).query)["q"])
             return json.dumps({"results": results}).encode()
         with patch("collect_news._public_url"), patch.dict("os.environ", AI_DIGEST_SEARCH_URL="https://search.test"):
             items, issues = _source(source, {}, NOW, fetch)
         self.assertEqual([i["url"] for i in items], [url])
+        self.assertEqual(queries, [source["query"]])
         self.assertEqual(items[0]["primary_source"], "@thsottiaux")
         self.assertIn("Codex release notes", items[0]["evidence"])
+
+    def test_stale_x_search_recovers_verified_post_with_dated_account_query(self):
+        from collect_news import _source
+        account = "OpenAI"
+
+        def link(age_hours):
+            millis = int(NOW.timestamp() * 1000) - age_hours * 3600000
+            return f"https://x.com/{account}/status/{(millis - 1288834974657) << 22}"
+
+        source = {"id": "org", "type": "searxng", "query": "site:x.com/OpenAI AI", "x_account": account}
+        queries = []
+
+        def fetch(address, size):
+            args = parse_qs(urlsplit(address).query)
+            if "q" in args:
+                query = args["q"][0]
+                queries.append(query)
+                urls = [link(80)] if query == source["query"] else [link(80), link(42)]
+                return json.dumps({"results": [{"url": url} for url in urls]}).encode()
+            self.assertEqual(args["url"], [link(42)])
+            return json.dumps({"author_url": "https://x.com/OpenAI", "html": "<p>Model release</p>"}).encode()
+
+        stats = {}
+        with patch("collect_news._public_url"), patch.dict("os.environ", AI_DIGEST_SEARCH_URL="https://search.test"):
+            items, issues = _source(source, {"window_hours": 48}, NOW, fetch, stats)
+        self.assertEqual(queries, [source["query"], "site:x.com/OpenAI/status after:2026-09-22"])
+        self.assertEqual([item["url"] for item in items], [link(42)])
+        self.assertEqual((stats["matching"], stats["stale"], stats["verified"]), (2, 1, 1))
+        self.assertEqual(stats["dated_results"], 2)
+        self.assertEqual(issues, [])
 
     def test_semantic_selection_prefers_relevant_primary_and_validates_ids(self):
         from selection import select_daily

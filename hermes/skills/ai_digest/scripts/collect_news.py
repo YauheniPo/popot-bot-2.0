@@ -964,17 +964,19 @@ def _collect_searxng(source: dict, source_id: str, now: datetime, fetch, limit: 
     # Only an explicit loopback SearXNG endpoint is allowed to reach the private
     # local service. Search-result URLs and redirects still require public IPs.
     allow_loopback = urlsplit(endpoint).hostname == "127.0.0.1"
-    url = endpoint.rstrip("/") + "/search?" + urlencode({"q": source["query"], "format": "json"})
-    _public_url(url, allow_loopback=allow_loopback)
-    if allow_loopback and getattr(fetch, "supports_loopback_search", False):
-        response = json.loads(fetch(url, max_bytes, allow_loopback=True))
-    else:
-        response = _json(fetch, url, max_bytes)
-    results = response.get("results", [])
+
+    def search(query):
+        url = endpoint.rstrip("/") + "/search?" + urlencode({"q": query, "format": "json"})
+        _public_url(url, allow_loopback=allow_loopback)
+        if allow_loopback and getattr(fetch, "supports_loopback_search", False):
+            return json.loads(fetch(url, max_bytes, allow_loopback=True))
+        return _json(fetch, url, max_bytes)
+
+    response = search(source["query"])
     if source.get("x_account"):
         return _collect_searxng_x_posts(source, source_id, now, fetch, limit, max_chars, window,
-                                        response, results, stats, issues)
-    for result in results[:limit]:
+                                        response, search, stats, issues)
+    for result in response.get("results", [])[:limit]:
         item = _item(result.get("title", ""), result.get("url", ""),
                      _date(result.get("publishedDate") or result.get("published_at")),
                      result.get("content", ""), source_id, now, window, max_chars)
@@ -985,11 +987,22 @@ def _collect_searxng(source: dict, source_id: str, now: datetime, fetch, limit: 
 
 
 def _collect_searxng_x_posts(source, source_id, now, fetch, limit, max_chars, window,
-                             response, results, stats, issues):
+                             response, search, stats, issues):
     stats = stats if stats is not None else {}
     stats["unresponsive_engines"] = len(response.get("unresponsive_engines") or [])
-    items = _x_posts(results, source["x_account"], source_id, now, fetch, limit, max_chars,
-                     window, stats)
+    account = source["x_account"]
+    results = response.get("results", [])
+    items = _x_posts(results, account, source_id, now, fetch, limit, max_chars, window, stats)
+    if stats["matching"] == stats["stale"]:
+        # Search engines take calendar dates. Include the boundary day and check exact post times in _x_posts.
+        after = (now - timedelta(hours=window, days=1)).date()
+        dated = search(f"site:x.com/{account}/status after:{after}")
+        dated_results = dated.get("results", [])
+        stats["dated_results"] = len(dated_results)
+        stats["unresponsive_engines"] = max(stats["unresponsive_engines"],
+                                           len(dated.get("unresponsive_engines") or []))
+        items = _x_posts(results + dated_results, account, source_id, now, fetch,
+                         limit, max_chars, window, stats)
     if not items or stats["unverified"] or stats["unresponsive_engines"]:
         degraded = stats["unverified"] or stats["unresponsive_engines"]
         issues.append({"id": source_id, "kind": "degraded" if degraded else "empty",
