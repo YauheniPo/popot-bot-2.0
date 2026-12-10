@@ -67,7 +67,7 @@ class CronSkillToolsTests(unittest.TestCase):
         exec(apply_source("cron/scheduler.py", SCHEDULER_SOURCE), namespace)
         self.resolve = namespace["_resolve_cron_enabled_toolsets"]
         toolsets = {}
-        exec(apply_source("toolsets.py", TOOLSETS_SOURCE), toolsets)
+        exec(apply_source("tools/toolsets.py", TOOLSETS_SOURCE), toolsets)
         self.toolsets = toolsets["TOOLSETS"]
 
     def tools(self, job, disabled=()):
@@ -138,7 +138,7 @@ class CronSkillToolsTests(unittest.TestCase):
         self.assertTrue(required, "Cron skill repair must be registered in the managed updater")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            originals = {"cron/scheduler.py": SCHEDULER_SOURCE, "toolsets.py": TOOLSETS_SOURCE}
+            originals = {"cron/scheduler.py": SCHEDULER_SOURCE, "tools/toolsets.py": TOOLSETS_SOURCE}
             for name, source in originals.items():
                 target = root / name
                 target.parent.mkdir(parents=True, exist_ok=True)

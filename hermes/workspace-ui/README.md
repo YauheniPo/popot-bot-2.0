@@ -5,6 +5,10 @@
 существующие gateway, официальный dashboard и `/home/hermes/.hermes`.
 Второй gateway/Telegram polling не запускается. Официальная панель остаётся
 на своём адресе; Workspace добавляет свой UI, Office и операции с рабочими файлами.
+С Hermes 1.0.0 официальный Dashboard по умолчанию направляет интерактивные
+чаты в gateway. Workspace продолжает использовать защищённый Dashboard API
+для Sessions, Skills, Jobs и MCP. После обновления проверьте вход через
+Tailscale и открытие этих разделов в Workspace.
 
 ## Состояние cron-задач в обеих панелях
 
@@ -132,6 +136,9 @@ Workspace доступен на `https://<VPS-Tailscale-hostname>:3002` с па�
 `HERMES_WORKSPACE_PASSWORD`. Нужны подключение к tailnet, разрешение ACL на этот
 порт и включённый Tailscale HTTPS. Публичные firewall-порты не открываются.
 Официальный dashboard остаётся на HTTPS 443 и использует свою авторизацию.
+Hermes Webapp доступен отдельно на HTTPS 9119 через Tailscale Serve и использует
+собственную регистрацию Nous OAuth. Для авторизации API в Workspace продолжайте
+входить через официальный Dashboard на HTTPS 443.
 
 Workspace слушает только `127.0.0.1:3002`, gateway API — `127.0.0.1:8642`.
 Служба получает API token и пароль из общего `.env` при запуске, а не из
@@ -699,9 +706,9 @@ Hermes и вызова инструмента главным агентом. О�
 OpenRouter fallback. Read-only роли не являются технической изоляцией доступа:
 субагенты наследуют возможности родителя, поэтому нельзя считать их sandbox.
 
-Закреплённый [Hermes delegate tool](https://github.com/NousResearch/hermes-agent/blob/29112bef099274229cadff79cdff7bf7b99c4b77/tools/delegate_tool.py)
+Закреплённый [Hermes delegate tool](https://github.com/NousResearch/hermes-agent/blob/2e0157dd930767521e3f9ed1a7f61a7b59a0576d/agent/subagents/spawn.py)
 уже поддерживает фоновые задания и
-[сохранение состояния и доставку completion](https://github.com/NousResearch/hermes-agent/blob/29112bef099274229cadff79cdff7b99c4b77/tools/async_delegation.py)
+[сохранение состояния и доставку completion](https://github.com/NousResearch/hermes-agent/blob/2e0157dd930767521e3f9ed1a7f61a7b59a0576d/agent/subagents/background.py)
 в исходную сессию. Мы используем этот механизм без второго gateway и без
 поллеров. Инструкции требуют итог с доказательствами, явное сообщение об ошибке
 и максимум один осмысленный повтор; это не новая гарантия доставки после любого

@@ -250,6 +250,22 @@
   changed_when: false
   when: hermes_gateway_enabled | bool
 
+- name: Verify the Webapp login gate before publishing it
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ vps_gateway_webapp.port }}/"
+    status_code: 302
+    follow_redirects: none
+    use_netrc: false
+    use_proxy: false
+    timeout: 3
+  register: hermes_webapp_ready
+  retries: 10
+  delay: 3
+  until: >-
+    hermes_webapp_ready is succeeded and
+    (hermes_webapp_ready.location | default('') | urlsplit('path')) == '/login'
+  when: hermes_webapp_public_url is defined
+
 - name: Verify gateway startup notification is enabled
   ansible.builtin.command:
     argv: [systemctl, is-enabled, --quiet, hermes-startup-notify.service]

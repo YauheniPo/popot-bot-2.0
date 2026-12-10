@@ -374,6 +374,37 @@ class VerifyUpdateStateTests(unittest.TestCase):
         with self.assertRaisesRegex(verify_update_state.VerificationError, "files disappeared"):
             verify_update_state.compare_snapshots(before, after)
 
+    def test_post_update_allows_proven_pm_rotation_and_plugin_check_reset(self):
+        receipt_dir = self.home / "logs/update_receipts"
+        receipt_dir.mkdir(parents=True)
+        old_receipt = receipt_dir / "pm_20261130T124600Z-plugin-check-42-00000000000000000000000000000001.json"
+        old_receipt.write_text("old receipt")
+        for day in range(1, 21):
+            receipt = receipt_dir / f"pm_202612{day:02d}T010203Z-sync-42-00000000000000000000000000000002.json"
+            receipt.write_text(f"receipt {day}")
+        markers = [self.home / prefix / "plugin-update-checks/last-run"
+                   for prefix in ("", "profiles/builder")]
+        for marker in markers:
+            marker.parent.mkdir(parents=True)
+            marker.write_text("check timestamp")
+        unrelated = self.home / "skills/custom-review/plugin-update-checks/last-run"
+        unrelated.parent.mkdir()
+        unrelated.write_text("user file")
+        before = verify_update_state.create_snapshot(self.home)
+        for path in [old_receipt, *markers]:
+            path.unlink()
+        after = verify_update_state.create_snapshot(self.home, previous_snapshot=before)
+        verify_update_state.compare_snapshots(before, after)
+
+        unrelated.unlink()
+        with self.assertRaisesRegex(verify_update_state.VerificationError, "skills/custom-review/"):
+            verify_update_state.compare_snapshots(before, verify_update_state.create_snapshot(self.home))
+        unrelated.write_text("user file")
+        for receipt in list(receipt_dir.iterdir())[:2]:
+            receipt.unlink()
+        with self.assertRaisesRegex(verify_update_state.VerificationError, old_receipt.name):
+            verify_update_state.compare_snapshots(before, verify_update_state.create_snapshot(self.home))
+
     def test_post_update_bundled_skill_rename_is_not_a_loss(self) -> None:
         # Hermes's own skill-sync renames/recategorizes bundled skills on
         # every update (e.g. skills/github/foo -> skills/web/foo). Same

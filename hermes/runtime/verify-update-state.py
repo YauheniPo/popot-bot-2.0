@@ -10,8 +10,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 from typing import Any
@@ -51,15 +53,27 @@ KEPT_CACHE_SUBDIRECTORIES = {"images", "audio", "videos", "documents", "screensh
 # Git worktrees use a .git file, not a directory; exclude Git metadata in both forms.
 EXCLUDED_FILE_NAMES = {".git", ".backup.lock", "gateway.lock", "gateway.pid", "cron.pid"}
 EXCLUDED_FILE_SUFFIXES = (".pyc", ".pyo", ".db-wal", ".db-shm", ".db-journal")
+HOST_MANAGED_ROOT_DIRECTORIES = {"portal-recovery", "lost+found"}
+BRIDGE_LOG_PATHS = {(*parent, name) for parent in (("platforms", "whatsapp"), ("whatsapp",))
+                    for name in ("bridge.log", "bridge.log.1")}
+BACKUP_STAGE_NAME = re.compile(r"\.hermes-backup-stage-[0-9a-f]{32}")
+BACKUP_STAGE_FILES = {"owner.lock", "archive.partial", "snapshot.db", "snapshot.db-journal",
+                      "snapshot.db-wal", "snapshot.db-shm"}
+# Hermes PM retains its 20 lexicographically newest generated receipts per home.
+PM_RECEIPT_KEEP = 20
+PM_RECEIPT_NAME = re.compile(r"pm_[0-9]{8}T[0-9]{6}Z-(?:sync|update|plugin-check)-[0-9]+-[0-9a-f]{32}\.json")
 
 
 class VerificationError(RuntimeError):
     """Raised when an update safety invariant is not satisfied."""
 
 
-def _excluded_runtime_path(relative_path: Path, pm_runtime: bool = False) -> bool:
+def _excluded_runtime_path(relative_path: Path, pm_runtime: bool = False,
+                           current_backup: bool = False) -> bool:
     parts = relative_path.parts
     if parts and parts[0] == "hermes-agent":
+        return True
+    if current_backup and parts and parts[0] in HOST_MANAGED_ROOT_DIRECTORIES:
         return True
     if len(parts) >= 3 and parts[0] == "profiles":
         parts = parts[2:]
@@ -68,11 +82,14 @@ def _excluded_runtime_path(relative_path: Path, pm_runtime: bool = False) -> boo
     # hermes-agent is root-only upstream, not excluded inside a named profile.
     if parts[0] in EXCLUDED_ROOT_DIRECTORIES or (pm_runtime and parts[0] in PM_EXCLUDED_ROOT_ENTRIES):
         return True
+    if current_backup and (parts in BRIDGE_LOG_PATHS or parts[:2] == ("runtime", "provider-plugins")):
+        return True
     kept_cache = KEPT_CACHE_SUBDIRECTORIES | ({"generated"} if pm_runtime else set())
     return parts[0] == "cache" and len(parts) >= 2 and parts[1] not in kept_cache
 
 
-def _archivable_file(root: Path, current: Path, name: str, pm_runtime: bool = False) -> Path | None:
+def _archivable_file(root: Path, current: Path, name: str, pm_runtime: bool = False,
+                     current_backup: bool = False) -> Path | None:
     """Return the file if it is archivable, or None if it must be skipped."""
     path = current / name
     if path.is_symlink():
@@ -85,26 +102,49 @@ def _archivable_file(root: Path, current: Path, name: str, pm_runtime: bool = Fa
         path.resolve().relative_to(root)
     except ValueError as exc:
         raise VerificationError(f"backup file escapes HERMES_HOME: {path}") from exc
-    if _excluded_runtime_path(path.relative_to(root), pm_runtime):
+    if _excluded_runtime_path(path.relative_to(root), pm_runtime, current_backup):
         return None
     return path
+
+
+def _is_backup_stage(path: Path) -> bool:
+    if not BACKUP_STAGE_NAME.fullmatch(path.name):
+        return False
+    try:
+        lease = path / "owner.lock"
+        if any(entry.name not in BACKUP_STAGE_FILES or entry.is_symlink()
+               or not entry.is_file() or entry.stat().st_nlink != 1 for entry in path.iterdir()):
+            return False
+        descriptor = os.open(lease, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as handle:
+            metadata = os.fstat(handle.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                return False
+            handle.seek(1)
+            return handle.read(128) == f"hermes-backup-stage-v1:{path.name}\n".encode("ascii")
+    except OSError:
+        return False
 
 
 def _inventory_directory(root: Path) -> list[Path]:
     """Walk HERMES_HOME and return every archivable file, fail-closed on escapes."""
     files: list[Path] = []
     pm_runtime = (root / "hermes-agent/pm/environments.py").is_file()
+    # Pre-update inventory follows the installed backup walker, even if the
+    # deployment bundle already targets a newer version.
+    current_backup = (root / "hermes-agent/hermes_cli/backup_staging.py").is_file()
     for directory, directory_names, file_names in os.walk(root, followlinks=False):
         current = Path(directory)
         directory_names[:] = [
             name
             for name in directory_names
             if name not in EXCLUDED_DIRECTORIES
-            and not _excluded_runtime_path((current / name).relative_to(root), pm_runtime)
             and not (current / name).is_symlink()
+            and not _excluded_runtime_path((current / name).relative_to(root), pm_runtime, current_backup)
+            and not (current_backup and _is_backup_stage(current / name))
         ]
         for name in file_names:
-            path = _archivable_file(root, current, name, pm_runtime)
+            path = _archivable_file(root, current, name, pm_runtime, current_backup)
             if path is not None:
                 files.append(path)
     return files
@@ -376,6 +416,25 @@ def verify_backup(backup_path: Path, before_snapshot: dict[str, Any]) -> None:
     )
 
 
+def installer_runtime_cleanup(path: str, after_files: set[str]) -> bool:
+    relative = Path(path)
+    parts = relative.parts
+    if len(parts) >= 3 and parts[0] == "profiles":
+        parts = parts[2:]
+    # Catalog changes reset the next-check clock for each affected profile.
+    if parts == ("plugin-update-checks", "last-run"):
+        return True
+    if parts[:-1] != ("logs", "update_receipts") or not PM_RECEIPT_NAME.fullmatch(relative.name):
+        return False
+    # Treat a missing receipt as rotated only if the resulting directory shows
+    # the complete retention window ahead of it. Backups must still contain it.
+    return sum(
+        candidate.parent == relative.parent and candidate.name > relative.name
+        and PM_RECEIPT_NAME.fullmatch(candidate.name) is not None
+        for candidate in map(Path, after_files)
+    ) >= PM_RECEIPT_KEEP
+
+
 def compare_snapshots(before: dict[str, Any], after: dict[str, Any]) -> None:
     compare_database_maps(
         before["databases"],
@@ -388,7 +447,8 @@ def compare_snapshots(before: dict[str, Any], after: dict[str, Any]) -> None:
     # -> skills/web/foo/SKILL.md) -- same bytes, new path, not data loss.
     after_hashes = after.get("file_hashes", {})
     before_hashes = before.get("file_hashes", {})
-    survivors = set(before["files"]) & set(after["files"])
+    before_files, after_files = set(before["files"]), set(after["files"])
+    survivors = before_files & after_files
     # Only content at a path the pre-update snapshot did not already have can
     # be where a moved file landed, and each such copy accounts for exactly
     # one move. Counting them keeps a deleted duplicate visible: an identical
@@ -397,7 +457,9 @@ def compare_snapshots(before: dict[str, Any], after: dict[str, Any]) -> None:
         digest for path, digest in after_hashes.items() if path not in survivors
     )
     missing_files: list[str] = []
-    for path in sorted(set(before["files"]) - set(after["files"])):
+    for path in sorted(before_files - after_files):
+        if installer_runtime_cleanup(path, after_files):
+            continue
         digest = before_hashes.get(path)
         if digest is not None and relocated[digest] > 0:
             relocated[digest] -= 1

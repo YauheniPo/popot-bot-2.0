@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Retire exact recorded managed edits before Git merges the operator's changes.
+"""Retire exact managed edits before Git merges the operator's changes.
 
 The complete tracked working tree is retained in a recovery ref before any write.
 Unknown or locally modified patch blocks remain untouched and use normal Git merge.
@@ -9,8 +9,11 @@ import difflib
 import hashlib
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import time
+
+EDGE_TTS_TARGET = b'tools/tts_tool.py'
 
 
 def git(root, *args):
@@ -107,7 +110,12 @@ def pending_writes(root, names, records):
             current = target.read_text()
         except UnicodeError:
             continue
-        cleaned = retire(original, current, records)
+        if name == EDGE_TTS_TARGET:
+            # This patch has its own installer and was never in the gateway patch registry.
+            helper = Path(__file__).resolve().parents[1] / 'ops/apply-edge-tts-retry.py'
+            cleaned = runpy.run_path(str(helper))['retire_patch'](original, current)
+        else:
+            cleaned = retire(original, current, records)
         if cleaned != current:
             writes.append((target, cleaned))
     return writes
@@ -115,14 +123,14 @@ def pending_writes(root, names, records):
 
 def prepare(root):
     state = root / '.local-hermes-patches.json'
-    if not state.is_file():
+    names = git(root, 'diff', 'HEAD', '--name-only', '-z').split(b'\0')
+    if not state.is_file() and EDGE_TTS_TARGET not in names:
         return None
     if git(root, 'diff', '--cached', '--name-only'):
         raise RuntimeError('Installed checkout has staged changes; reconcile them before upgrading')
-    records = json.loads(state.read_text())
+    records = json.loads(state.read_text()) if state.is_file() else {}
     if not isinstance(records, dict):
         raise RuntimeError('Invalid managed patch state')
-    names = git(root, 'diff', 'HEAD', '--name-only', '-z').split(b'\0')
     writes = pending_writes(root, names, records)
     if not writes:
         return None
@@ -141,4 +149,4 @@ if __name__ == '__main__':
     parser.add_argument('checkout', type=Path)
     args = parser.parse_args()
     recovery = prepare(args.checkout)
-    print(f'Managed patches retired; recovery: {recovery}' if recovery else 'No recorded patches to retire')
+    print(f'Managed patches retired; recovery: {recovery}' if recovery else 'No managed patches to retire')

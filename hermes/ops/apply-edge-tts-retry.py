@@ -69,6 +69,17 @@ async def _generate_edge_tts(text, output_path, tts_config):
 
 
 '''
+SYNTHESIS_OLD = SPLIT_OLD.replace("tools.tts_tool_providers", "speech.synthesis.providers")
+SYNTHESIS_NEW = SPLIT_NEW.replace("tools.tts_tool_providers", "speech.synthesis.providers")
+PATCHES = ((SYNTHESIS_OLD, SYNTHESIS_NEW), (SPLIT_OLD, SPLIT_NEW), (OLD, NEW))
+
+
+def retire_patch(original: str, current: str) -> str:
+    """Reverse only an exact managed wrapper whose original anchor is still known."""
+    for old, new in PATCHES:
+        if original.count(old) == 1 and current.count(new) == 1:
+            return current.replace(new, old, 1)
+    return current
 
 
 def _trusted_roots() -> list[Path]:
@@ -97,8 +108,10 @@ def patch_target(target: Path) -> str:
         source = handle.read()
         if MARKER in source:
             return "Edge TTS transient retry already installed"
-        old, new = (SPLIT_OLD, SPLIT_NEW) if SPLIT_OLD in source else (OLD, NEW)
-        if old not in source:
+        for old, new in PATCHES:
+            if old in source:
+                break
+        else:
             return "Edge TTS retry skipped: upstream implementation changed"
         handle.seek(0)
         handle.write(source.replace(old, new, 1))

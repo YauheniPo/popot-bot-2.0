@@ -71,14 +71,14 @@ class CompressionRecoveryTests(unittest.TestCase):
         config = mock.Mock(return_value={})
         ns = {'_get_auxiliary_task_config': config, '_try_main_fallback_chain': main_chain}
         code = textwrap.dedent(patch_block('compression uses configured fallback'))
-        exec('def select(task, failed_provider, reason, failed_model, failed_base_url, failure_scope):\n'
+        exec('def select(task, failed_provider, reason, failed_model, failed_base_url, failure_scope, skip_lanes):\n'
              + textwrap.indent(code, '    ') + '    return chain\n', ns)
         scope = object()
-        args = ('compression', 'nvidia', 'timeout', 'primary', 'endpoint', scope)
+        args = ('compression', 'nvidia', 'timeout', 'primary', 'endpoint', scope, {'used'})
         self.assertIs(ns['select'](*args), inherited)
         main_chain.assert_called_once_with('compression', 'nvidia', reason='timeout',
                                           failed_model='primary', failed_base_url='endpoint',
-                                          failure_scope=scope)
+                                          failure_scope=scope, skip_lanes={'used'})
         main_chain.reset_mock()
         for override in ([], None, [{'provider': 'nous', 'model': 'chosen'}], 'invalid'):
             with self.subTest(override=override):
@@ -130,6 +130,7 @@ class CompressionRecoveryUpstreamTests(unittest.TestCase):
                                  _evict_cached_agent=mock.Mock(), _clear_conversation_scope=mock.Mock(),
                                  _sync_telegram_topic_binding=mock.Mock(),
                                  _hmwa_defer_exhaustion_reset=mock.Mock(return_value=False),
+                                 _hmwa_replay_exhausted_request=mock.Mock(),
                                  _hmwa_rotate_exhausted_session=mock.AsyncMock(return_value=new))
         for result in ({'compression_exhausted': True, 'turn_exit_reason': 'context_compression_timeout'},
                        {'compression_deferred': True, 'compression_exhausted': True}, {}):
@@ -145,6 +146,7 @@ class CompressionRecoveryUpstreamTests(unittest.TestCase):
         self.assertIs(entry, new)
         self.assertIn('auto-reset', response)
         runner._hmwa_rotate_exhausted_session.assert_awaited_once_with(old, 'key', source)
+        runner._hmwa_replay_exhausted_request.assert_called_once()
 
     def test_all_touched_upstream_files_parse(self):
         for path in ('gateway/run_turn_persistence.py', 'gateway/run_turn_runner.py', 'agent/auxiliary_client.py'):
@@ -154,9 +156,11 @@ class CompressionRecoveryUpstreamTests(unittest.TestCase):
     def test_inherited_chain_skips_failed_paid_unavailable_and_small_routes(self):
         routes = [{'provider': provider, 'model': model} for provider, model in (
             ('openrouter', 'paid'), ('nvidia', 'primary'), ('nous', 'unavailable'),
-            ('openrouter', 'small:free'), ('openrouter', 'working:free'))]
+            ('openrouter', 'small:free'), ('openrouter', 'visited:free'),
+            ('openrouter', 'working:free'))]
         client = object()
-        resolve = mock.Mock(side_effect=[(None, None), (client, 'small:free'), (client, 'working:free')])
+        resolve = mock.Mock(side_effect=[(None, None), (client, 'small:free'),
+                                        (client, 'visited:free'), (client, 'working:free')])
         ns = {
             'logger': mock.Mock(), '_get_auxiliary_task_config': lambda _: {},
             '_failed_backend_skip': lambda *_a, **_k: lambda p, m, _: (p, m) == ('nvidia', 'primary'),
@@ -166,6 +170,7 @@ class CompressionRecoveryUpstreamTests(unittest.TestCase):
             '_resolve_fallback_entry': resolve,
             '_context_too_small': lambda entry, *_a, **_k: entry['model'] == 'small:free',
         }
+        lane = self.method('agent/auxiliary_client.py', '_fallback_lane', ns)
         self.method('agent/auxiliary_client.py', '_try_main_fallback_chain', ns)
         select = self.method('agent/auxiliary_client.py', '_try_configured_fallback_chain', ns)
         modules = {
@@ -173,7 +178,8 @@ class CompressionRecoveryUpstreamTests(unittest.TestCase):
             'hermes_cli.fallback_config': SimpleNamespace(get_fallback_chain=lambda c: c['fallback_providers']),
         }
         with mock.patch.dict('sys.modules', modules):
-            self.assertEqual(select('compression', 'nvidia', failed_model='primary'),
+            self.assertEqual(select('compression', 'nvidia', failed_model='primary',
+                                    skip_lanes={lane(client, 'visited:free', 'openrouter')}),
                              (client, 'working:free', 'openrouter'))
             self.assertEqual(resolve.call_args_list, [mock.call(route) for route in routes[2:]])
             # /fallback off takes effect on the next read, without managed defaults being restored.

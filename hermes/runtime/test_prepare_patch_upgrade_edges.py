@@ -111,7 +111,7 @@ class PatchUpgradeEdgeCaseTests(unittest.TestCase):
                 runpy.run_path(script, run_name='__main__')
             outputs.append(output.getvalue().strip())
         self.assertRegex(outputs[0], r'^Managed patches retired; recovery: refs/hermes-managed/pre-upgrade/\d+$')
-        self.assertEqual(outputs[1], 'No recorded patches to retire')
+        self.assertEqual(outputs[1], 'No managed patches to retire')
 
 
 if __name__ == '__main__':

@@ -57,7 +57,8 @@ with tempfile.TemporaryDirectory() as directory:
     Path(directory, 'config.yaml').write_text(yaml.safe_dump(config))
     sys.path.insert(0, sys.argv[1])
     from agent.skill_commands import build_auto_load_prompt
-    with mock.patch('agent.skill_utils.sys.platform', 'linux'):
+    from agent.skill_utils import PLATFORM_MAP
+    with mock.patch.dict(PLATFORM_MAP, linux=sys.platform):
         prompt, loaded, missing = build_auto_load_prompt(
             user_config=config, home_override=Path(directory))
         assert 'task_verification' in loaded, (loaded, missing)
@@ -365,14 +366,20 @@ with tempfile.TemporaryDirectory() as directory:
     def test_native_full_backup_walker_agrees_with_update_verifier(self):
         # Execute the pinned source's real walker and its constants without
         # importing the unrelated CLI/provider dependency graph.
+        from hermes_cli.backup_staging import prune_backup_staging, reclaim_backup_staging, staged_backup_file
+
         names = {"_QUICK_SNAPSHOTS_DIR", "_EXCLUDED_DIRS", "_EXCLUDED_ROOT_DIRS",
                  "_EXCLUDED_BACKUP_ROOT_DIRS", "_KEPT_CACHE_SUBDIRS", "_in_excluded_root_dir",
                  "_SQLITE_SIDECAR_SUFFIXES", "_EXCLUDED_SUFFIXES", "_EXCLUDED_NAMES",
                  "_EXCLUDED_PREFIXES", "_is_non_regular_path", "_is_link_path", "_should_exclude", "_iter_backup_files",
                  "LOCAL_RUNTIME_ROOT_DIRS", "RETIRED_GENERATION_DIR_SUFFIX",
-                 "PM_RUNTIME_ROOT_DIRS", "SECRET_CACHE_FILES", "profile_root_entry", "GENERATED_SUBDIR"}
-        namespace = {"Path": Path, "os": os, "stat": stat, "suppress": contextlib.suppress}
-        for source in ("agent/provider_media.py", "hermes_constants.py", "hermes_state_dbfile.py", "hermes_cli/home_data_layout.py", "hermes_cli/backup.py"):
+                 "PM_RUNTIME_ROOT_DIRS", "SECRET_CACHE_FILES", "profile_root_entry", "GENERATED_SUBDIR",
+                 "HOST_MANAGED_ROOT_DIRS", "BRIDGE_LOG_PARTS", "PROVIDER_PLUGIN_SNAPSHOT_PARTS",
+                 "_PRE_UPDATE_BACKUPS_DIR"}
+        namespace = {"Path": Path, "os": os, "stat": stat, "suppress": contextlib.suppress,
+                     "prune_backup_staging": prune_backup_staging, "reclaim_backup_staging": reclaim_backup_staging}
+        for source in ("agent/provider_media.py", "hermes_constants.py", "persistence/sqlite/_state/dbfile.py",
+                       "hermes_cli/home_data_layout.py", "hermes_cli/backup.py"):
             tree = ast.parse(self.patched_source(source))
             selected = [node for node in tree.body if getattr(node, "name", "") in names
                         or isinstance(node, ast.Assign) and any(
@@ -395,24 +402,40 @@ with tempfile.TemporaryDirectory() as directory:
                                  "cache/documents/file", "cache/screenshots/screen", "cache/citations/evidence",
                                  "tools/python/runtime", "installs/runtime/dependency", "cache/generated/image.png",
                                  "bws_cache.json", "bws_cache.enc.json", "op_cache.json", "photon-sidecar.json", "browser-profile/Login Data", "browser-profiles/default/Cookies",
-                                 "browser_profiles/default/Cookies", "skills/.archive/custom/SKILL.md"):
+                                 "browser_profiles/default/Cookies", "skills/.archive/custom/SKILL.md",
+                                 "portal-recovery/restore.json", "runtime/provider-plugins/stamp",
+                                 "platforms/whatsapp/bridge.log", "whatsapp/bridge.log.1"):
                     path = home / (prefix + relative)
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text("fixture")
             (home / "hermes-agent/pm").mkdir(parents=True, exist_ok=True)
             (home / "hermes-agent/pm/environments.py").touch()
+            staging_source = home / "hermes-agent/hermes_cli/backup_staging.py"
+            staging_source.parent.mkdir()
+            old_snapshot = verifier.create_snapshot(home)
+            self.assertIn("runtime/provider-plugins/stamp", old_snapshot["files"])
+            staging_source.touch()
             archive_path = home.parent / "backup.zip"
-            native_files = list(namespace["_iter_backup_files"](home, archive_path))
+            fake_stage = home / (".hermes-backup-stage-" + "0" * 32)
+            fake_stage.mkdir()
+            (fake_stage / "snapshot.db").write_text("ordinary file")
+            with staged_backup_file(home, "archive.partial") as stage:
+                stage.write_text("active backup")
+                native_files = list(namespace["_iter_backup_files"](home, archive_path))
+                snapshot = verifier.create_snapshot(home)
             # Reproduce shutdown cleanup between inventory and archive writes.
             for lock in home.rglob("gateway.lock"):
                 lock.unlink()
             with zipfile.ZipFile(archive_path, "w") as archive:
                 for path, relative in native_files:
                     archive.write(path, relative.as_posix())
-            snapshot = verifier.create_snapshot(home)
             self.assertEqual(set(snapshot["files"]), {str(relative) for _, relative in native_files})
             verifier.verify_backup(archive_path, snapshot)
             self.assertIn("personal.lock", snapshot["files"])
+            self.assertIn(f"{fake_stage.name}/snapshot.db", snapshot["files"])
+            self.assertNotIn("runtime/provider-plugins/stamp", snapshot["files"])
+            after = verifier.create_snapshot(home, previous_snapshot=old_snapshot)
+            self.assertIn("runtime/provider-plugins/stamp", after["files"])
             # Only the known runtime lock is disposable, not arbitrary files.
             (home / "personal.lock").unlink()
             missing_file = home / "personal.lock"
@@ -429,15 +452,9 @@ with tempfile.TemporaryDirectory() as directory:
         return source
 
     def tool_guardrails(self, **overrides):
-        # Execute the pinned controller and result classifier. Only the unrelated
-        # utils import is isolated; all inputs here are valid JSON.
-        classification = ModuleType("agent.tool_result_classification")
-        exec((Path(UPSTREAM) / "agent/tool_result_classification.py").read_text(),
-             classification.__dict__)
+        # Execute the pinned controller and result classifier on local JSON.
         guardrails = ModuleType("hermes_guardrails_fixture")
         with mock.patch.dict(sys.modules, {
-            "agent.tool_result_classification": classification,
-            "utils": SimpleNamespace(safe_json_loads=json.loads),
             guardrails.__name__: guardrails,
         }):
             exec(self.patched_source("agent/tool_guardrails.py"), guardrails.__dict__)
@@ -485,8 +502,8 @@ with tempfile.TemporaryDirectory() as directory:
                     controller.after_call("patch", args, json.dumps({"error": "no match"}))
                 controller.after_call("read_file", {"path": "test.py"}, json.dumps({"content": "new"}))
                 decision = controller.before_call("patch", args)
-                self.assertEqual(decision.code, "repeated_exact_failure_block")
-                self.assertTrue(decision.should_halt)
+                self.assertEqual(decision.code, "repeated_exact_failure_steer")
+                self.assertEqual(decision.action, "steer")
 
     def test_corrected_payload_and_landed_patch_allow_progress(self):
         _guardrails, controller = self.tool_guardrails()
@@ -610,10 +627,12 @@ with tempfile.TemporaryDirectory() as directory:
                     self.assertIn(message, text)
 
     def test_cron_rejects_guardrail_halt_even_when_native_result_says_completed(self):
+        from cron.scheduler_turn_verdict import refused_turn_error
+
         tree = ast.parse(self.patched_source("cron/scheduler.py"))
         function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                         and node.name == "_final_response_from_result")
-        namespace = {"logger": mock.Mock(), "is_max_iteration_handoff":
+        namespace = {"logger": mock.Mock(), "refused_turn_error": refused_turn_error, "is_max_iteration_handoff":
                      lambda r: str(r.get("turn_exit_reason", "")).startswith("max_iterations_reached")}
         exec(ast.unparse(ast.Module(body=[function], type_ignores=[])), namespace)
         finalize = namespace[function.name]
@@ -638,18 +657,14 @@ with tempfile.TemporaryDirectory() as directory:
         # second implementation of their allow/deny logic. Avoid importing the
         # unrelated providers, databases, and gateway dependency graph.
         toolsets = {}
-        exec(self.patched_source("toolsets.py"), toolsets)
-        namespace = {"os": os, "_LEGACY_TOOLSET_MAP": {},
-                     "_is_delegated_child_context": lambda: False,
-                     "_is_dispatcher_owned_worker": lambda: False}
+        exec(self.patched_source("tools/toolsets.py"), toolsets)
+        namespace = {"os": os, "_select_tool_names": toolsets["_select_tool_names"]}
         names = {"_with_cron_skill_tools", "_resolve_cron_enabled_toolsets",
-                 "_resolve_cron_disabled_toolsets", "_merge_mcp_into_per_job_toolsets",
-                 "_apply_toolset_selection", "_select_tool_names"}
-        for path in ("cron/scheduler.py", "model_tools.py"):
-            tree = ast.parse(self.patched_source(path))
-            selected = [node for node in tree.body if getattr(node, "name", "") in names]
-            exec("from __future__ import annotations\n" +
-                 ast.unparse(ast.Module(body=selected, type_ignores=[])), namespace)
+                 "_resolve_cron_disabled_toolsets", "_merge_mcp_into_per_job_toolsets"}
+        tree = ast.parse(self.patched_source("cron/scheduler.py"))
+        selected = [node for node in tree.body if getattr(node, "name", "") in names]
+        exec("from __future__ import annotations\n" +
+             ast.unparse(ast.Module(body=selected, type_ignores=[])), namespace)
         static_tools = SimpleNamespace(
             get_toolset=lambda name: toolsets["TOOLSETS"].get(name),
             resolve_toolset=lambda name: toolsets["resolve_toolset"](name, include_registry=False),
@@ -826,6 +841,7 @@ with tempfile.TemporaryDirectory() as directory:
               "_compose_run_delivery": lambda job, **kw: (
                   kw["final_response"] if kw["success"] else "failure notice", False, False, False, None),
               "_is_cron_silence_response": lambda content: content == "[SILENT]",
+                  "_origin_unresolved": lambda *a, **k: False,
               "SILENT_MARKER": "[SILENT]", "_normalize_deliver_value": lambda v: v,
               "_delivery_lane_value": lambda *a, **k: "origin",
               "_resolve_delivery_targets": lambda *a, **k: [] if outcome == "no_target" else ["telegram"],
@@ -892,7 +908,7 @@ with tempfile.TemporaryDirectory() as directory:
                                   "cron.scheduler_bookkeeping": SimpleNamespace(
                                       fail_empty_response=mock.Mock(), finish_completed_run=ns['_finish_completed_run'],
                                       finish_interrupted_run=ns['_finish_interrupted_run']),
-                                  "agent.secret_scope": secrets, "tools.terminal_scope": terminal,
+                                  "agent.secret_scope": secrets, "terminal_backends.terminal_scope": terminal,
                                   "hermes_cli.env_loader": SimpleNamespace(hydrate_profile_secret_sources=mock.Mock()),
                                   "cron.scheduler_provider": SimpleNamespace(routed_profile_fire=lambda: False),
                                   "tui_gateway.launch_profile_policy": SimpleNamespace(owner_secret_scope=mock.Mock())})
@@ -901,6 +917,9 @@ with tempfile.TemporaryDirectory() as directory:
         return fixture, ns, secrets, terminal
 
     def competitor_agent_run(self, outcome="repaired", shared_route=None, research=False):
+        from cron.scheduler_turn_verdict import refused_turn_error
+        from agent.turn_explainers import is_turn_explainer_reply
+
         fixture, _, _, _ = self.competitor_scheduler()
         if research:
             fixture.research_policy()
@@ -939,7 +958,9 @@ with tempfile.TemporaryDirectory() as directory:
             return responses.pop(0)
 
         cancellation.is_set.return_value = outcome == "cancelled"
-        namespace = {"logger": mock.Mock(), "is_max_iteration_handoff": lambda r: str(r.get("turn_exit_reason", "")).startswith("max_iterations_reached"), "_normalize_newlines": lambda s: s, "_prepare_job_prompt": lambda *a: (None, "research"),
+        namespace = {"logger": mock.Mock(), "refused_turn_error": refused_turn_error,
+                     "is_max_iteration_handoff": lambda r: str(r.get("turn_exit_reason", "")).startswith("max_iterations_reached"),
+                     "_normalize_newlines": lambda s: s, "_prepare_job_prompt": lambda *a: (None, "research"),
                      "_hermes_now": lambda: fixture.module.utc_now(),
                      "_CronRunScope": mock.Mock(return_value=scope),
                      "_load_cron_job_config": mock.Mock(return_value=SimpleNamespace(cfg={}, model="test-model")),
@@ -960,12 +981,16 @@ with tempfile.TemporaryDirectory() as directory:
             "run_job", "_final_response_from_result"}]
         exec("from __future__ import annotations\n" + ast.unparse(ast.Module(body=selected, type_ignores=[])), namespace)
         modules = {"run_agent": SimpleNamespace(AIAgent=mock.Mock()),
+                   "cron.scheduler": SimpleNamespace(_teardown_cron_agent=namespace["_teardown_cron_agent"],
+                                                     _finalize_cron_session=mock.Mock()),
                    "gateway.session_cron": SimpleNamespace(current_execution=lambda: None),
                    "gateway.media_repair": SimpleNamespace(
                        repair_explicit_computer_use_media_paths=lambda text, messages, **kwargs: text),
+                   "agent.turn_explainers": SimpleNamespace(is_turn_explainer_reply=is_turn_explainer_reply),
                    "cron.shared_model": SimpleNamespace(
                        routed_job=lambda job: {**job, **shared_route} if shared_route else job),
-                   "cron.unreachable_retry": SimpleNamespace(is_model_unreachable_failure=lambda *a: True),
+                   "cron.unreachable_retry": SimpleNamespace(
+                       flag_transient_retry_failure=lambda job, *_: job.update(_model_unreachable=True)),
                    "cron.quota_hold": SimpleNamespace(hold_seconds_from_failure=lambda *a: 300),
                    "cron.scheduler_diagnostics": SimpleNamespace(format_run_error=lambda e: str(e)),
                    "cron.scheduler_detached_worker": SimpleNamespace(
@@ -1032,7 +1057,7 @@ with tempfile.TemporaryDirectory() as directory:
                                         ("invalid", 2, True)):
             with self.subTest(outcome=outcome):
                 ns, actual, _output, response, _error = self.competitor_agent_run(outcome, research=True)
-                self.assertEqual(actual, success)
+                self.assertEqual(actual, success, _error)
                 self.assertEqual(ns["_run_agent_with_watchdog"].call_count, calls)
                 if success:
                     self.assertIn("Coverage: partial", response)
@@ -1055,7 +1080,7 @@ with tempfile.TemporaryDirectory() as directory:
         # Execute the pinned scheduler/adapter methods without sending a message.
         delivery = ast.parse((Path(UPSTREAM) / "cron/scheduler_delivery.py").read_text())
         selected = [n for n in delivery.body if getattr(n, "name", "") in {
-            "_cron_delivery_notify_enabled", "_live_route_metadata"}]
+            "_cron_delivery_notify_enabled", "_live_route_metadata", "_named_dm_topic"}]
         adapter = ast.parse((Path(UPSTREAM) / "plugins/platforms/telegram/adapter.py").read_text())
         selected += [n for cls in adapter.body if isinstance(cls, ast.ClassDef)
                      for n in cls.body if getattr(n, "name", "") == "_notification_kwargs"]
@@ -1070,6 +1095,7 @@ with tempfile.TemporaryDirectory() as directory:
                 for thread in (None, "123"):
                     target = SimpleNamespace(job={"id": "job"}, platform="telegram", thread_id=thread,
                         chat_id="42", runtime_adapter=None, loop=None, origin_target=False,
+                        run_session_id=None,
                         notify_delivery=ns["_cron_delivery_notify_enabled"](config))
                     _, metadata, media = ns["_live_route_metadata"](target)
                     for routed in (metadata, media):
@@ -1154,6 +1180,7 @@ with tempfile.TemporaryDirectory() as directory:
             "finish_completed_run", "_classify_delivery_outcome"}]
         ns = {"self_removal_delivery_allowed": lambda *a: False,
               "mark_job_run": mock.Mock(return_value=True), "finish_execution": mock.Mock(), "logger": mock.Mock(),
+              "os": os,
               "_normalize_deliver_value": lambda v: v, "_delivery_lane_value": lambda *a, **k: "telegram"}
         exec("from __future__ import annotations\n" + ast.unparse(ast.Module(body=selected, type_ignores=[])), ns)
         run = SimpleNamespace(job={"id": "job", "last_delivery_unverified": ["telegram"]},
@@ -1163,7 +1190,8 @@ with tempfile.TemporaryDirectory() as directory:
             "cron": SimpleNamespace(scheduler=SimpleNamespace(**ns)),
             "cron.scheduler_authority": SimpleNamespace(journal_path=lambda *a: Path('/nonexistent/receipt')),
             "cron.unreachable_retry": SimpleNamespace(is_retry_run=lambda j: False),
-            "cron.delivery_outcome": SimpleNamespace(settle_quietly=mock.Mock(), settled_outcome=lambda _: None),
+            "cron.delivery_outcome": SimpleNamespace(record_delivery_result=mock.Mock(),
+                settle_quietly=mock.Mock(), settled_outcome=lambda _: None),
             "cron.executions": SimpleNamespace(FIRER_FINISHED_STATES=set(), get_execution=lambda _: None, recover_receipted_execution=mock.Mock()),
         }):
             self.assertTrue(ns["finish_completed_run"](run, "owner", "exec-1"))
@@ -1214,10 +1242,13 @@ with tempfile.TemporaryDirectory() as directory:
             (job_dir / "z-later.md").write_text("UNRELATED REPORT")
             modules = {"cron.jobs": SimpleNamespace(get_cron_output_dir=lambda: root)}
             result = {"success": True, "execution_id": "exec-1", "execution_status": "completed",
-                      "delivery_outcome": "delivered", "output_file": str(current)}
+                      "delivery_outcome": "not_configured", "output_file": str(current)}
             with mock.patch.dict(sys.modules, modules):
-                completion = ns["_manual_run_completion"](result, "job-1", "Fitness", "telegram:123", 90)
-            self.assertIn("report delivered", completion["summary"])
+                completion = ns["_manual_run_completion"](result, "job-1", "Fitness", "local", 90)
+                result["delivery_outcome"] = "delivered"
+                external = ns["_manual_run_completion"](result, "job-1", "Fitness", "telegram:123", 90)
+            self.assertIn("report delivered", external["summary"])
+            self.assertNotIn("NEW REPORT", external["summary"])
             self.assertIn("NEW REPORT", completion["summary"])
             self.assertNotIn("INTERNAL INSTRUCTIONS", completion["summary"])
             self.assertNotIn("UNRELATED REPORT", completion["summary"])
@@ -1273,12 +1304,14 @@ with tempfile.TemporaryDirectory() as directory:
 
     def test_competitor_delivery_sends_news_and_checklist_without_generic_wrapper(self):
         tree = ast.parse(self.patched_source('cron/scheduler_delivery.py'))
-        selected = [n for n in tree.body if getattr(n, 'name', '') == '_deliver_result']
+        selected = [n for n in tree.body if getattr(n, 'name', '') in {
+            '_deliver_result', '_should_wrap_cron_response'}]
         live = mock.Mock(return_value=True)
         target = SimpleNamespace(live_adapter_ready=True, mirror_text='whole report')
         mirrors = []
         live.side_effect = lambda t, *args, **kwargs: mirrors.append(t.mirror_text) or True
         ns = dict(os=os, contextlib=contextlib, logger=logging.getLogger('test'), BOT_CHAT_PLATFORM='bot-chat',
+                  ROOM_PLATFORM='room', _inbox=SimpleNamespace(INBOX_PLATFORM='inbox'),
                   _resolve_delivery_targets=lambda *a, **kw: [{'platform': 'telegram', 'chat_id': '123', 'thread_id': '615640'}],
                   _record_delivery_verification=mock.Mock(), _sched=SimpleNamespace(load_config=lambda: {}),
                   _cron_delivery_notify_enabled=lambda cfg: True, _cron_mirror_delivery_enabled=lambda *a: False,
@@ -1321,6 +1354,7 @@ with tempfile.TemporaryDirectory() as directory:
         tree = ast.parse(self.patched_source("cron/scheduler_delivery.py"))
         selected = [node for node in tree.body if getattr(node, "name", "") == "_deliver_result"]
         ns = {"Path": Path, "os": os, "BOT_CHAT_PLATFORM": "bot-chat", "_record_delivery_verification": mock.Mock(),
+              "ROOM_PLATFORM": "room", "_inbox": SimpleNamespace(INBOX_PLATFORM="inbox"),
               "_resolve_delivery_targets": lambda *a, **kw: [{"platform": "telegram"}]}
         exec("from __future__ import annotations\n" + ast.unparse(ast.Module(body=selected, type_ignores=[])), ns)
         job = {"id": "job", "execution_id": "exec", "_competitor_split_report": True}

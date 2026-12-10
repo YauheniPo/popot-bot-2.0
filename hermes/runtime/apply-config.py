@@ -700,7 +700,7 @@ def _render_tailscale_serve_endpoint(service: Any) -> str:
     return f"{protocol} {port} {target}"
 
 
-def web_and_serve_assets(settings: dict[str, Any]) -> tuple[str, list[str]]:
+def web_and_serve_assets(settings: dict[str, Any], *, webapp_registered: bool = False) -> tuple[str, list[str]]:
     """Validate managed web settings and return (searxng_url, endpoints).
 
     Endpoints are rendered as "protocol port target" strings so the Tailscale
@@ -732,6 +732,16 @@ def web_and_serve_assets(settings: dict[str, Any]) -> tuple[str, list[str]]:
         })
         if any(service["port"] == port for service in serve_services):
             raise ValueError("Workspace port must not overlap managed Tailscale Serve endpoints")
+        serve_endpoints.append(endpoint)
+    webapp = settings.get("vps_gateway_webapp", {})
+    if webapp_registered and webapp.get("enabled", False) and tailscale_serve.get("enabled", False):
+        port = _integer_setting(settings, "vps_gateway_webapp.port", 1025, 65535)
+        https_port = _integer_setting(settings, "vps_gateway_webapp.https_port", 1025, 65535)
+        endpoint = _render_tailscale_serve_endpoint({
+            "protocol": "https", "port": https_port, "target": f"http://127.0.0.1:{port}",
+        })
+        if any(line.split()[1] == str(https_port) for line in serve_endpoints):
+            raise ValueError("Gateway Webapp HTTPS port must not overlap managed Tailscale Serve endpoints")
         serve_endpoints.append(endpoint)
     return searxng_url, serve_endpoints
 
@@ -822,7 +832,9 @@ def build_asset_values(
         1,
         1440,
     )
-    searxng_url, serve_endpoints = web_and_serve_assets(settings)
+    searxng_url, serve_endpoints = web_and_serve_assets(
+        settings, webapp_registered=(Path(hermes_home) / "webapp/sign-in-registration.json").is_file(),
+    )
 
     timer_values: dict[str, str] = {}
     timer_names = {
