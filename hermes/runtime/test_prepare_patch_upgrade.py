@@ -13,6 +13,9 @@ class PatchUpgradeTests(unittest.TestCase):
     source = test_installer_pin.FIXTURE
     setUp = test_installer_pin.InstallerPinTests.setUp
     git = test_installer_pin.InstallerPinTests.git
+    prepare = test_installer_pin.InstallerPinTests.prepare
+    run_prepare = test_installer_pin.InstallerPinTests.run_prepare
+    run_install = test_installer_pin.InstallerPinTests.run_install
 
     def prepare_managed(self):
         return runpy.run_path(str(Path(__file__).with_name('prepare-patch-upgrade.py')))
@@ -27,6 +30,41 @@ class PatchUpgradeTests(unittest.TestCase):
         (self.repo / '.local-hermes-patches.json').write_text(json.dumps({
             '# Local Hermes: fixture': {'source': block, 'digest': hashlib.sha256(block.encode()).hexdigest()}}))
         return original, current
+
+    def test_upgrades_edge_tts_patch_across_provider_module_move(self):
+        helper = Path(__file__).resolve().parents[1] / 'ops/apply-edge-tts-retry.py'
+        tts = runpy.run_path(str(helper))
+        relative = 'tools/tts_tool.py'
+        self.git(self.origin, 'checkout', '--detach', self.pin)
+        upstream_file = self.origin / relative
+        upstream_file.parent.mkdir()
+        context = '\n' + '# unrelated upstream context\n' * 12 + 'voice = "default"\n'
+        upstream_file.write_text(tts['SPLIT_OLD'] + context)
+        self.git(self.origin, 'add', relative)
+        self.git(self.origin, 'commit', '-qm', 'old Edge provider')
+        previous = self.git(self.origin, 'rev-parse', 'HEAD').strip()
+        upstream_file.write_text(tts['SYNTHESIS_OLD'] + context)
+        self.git(self.origin, 'commit', '-qam', 'move Edge provider')
+        target = self.git(self.origin, 'rev-parse', 'HEAD').strip()
+        self.git(self.repo, 'fetch', 'origin', target)
+        self.git(self.repo, 'checkout', '--detach', previous)
+
+        installed_file = self.repo / relative
+        self.assertIn('installed', tts['patch_target'](installed_file))
+        operator_context = context.replace('"default"', '"operator"')
+        installed_file.write_text(installed_file.read_text().replace(context, operator_context))
+        before = installed_file.read_text()
+        self.env['HERMES_MANAGED_PATCH_PREPARER'] = str(Path(__file__).with_name('prepare-patch-upgrade.py'))
+
+        self.assertEqual(self.prepare().returncode, 0)
+        result = self.run_install(target)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git(self.repo, 'stash', 'list'), '')
+        self.assertEqual(installed_file.read_text(), tts['SYNTHESIS_OLD'] + operator_context)
+        ref = self.git(self.repo, 'for-each-ref', '--format=%(refname)', 'refs/hermes-managed/pre-upgrade').strip()
+        self.assertEqual(self.git(self.repo, 'show', f'{ref}:{relative}'), before)
+        self.assertIn('installed', tts['patch_target'](installed_file))
+        self.assertEqual(installed_file.read_text(), tts['SYNTHESIS_NEW'] + operator_context)
 
     def test_retires_recorded_patch_preserves_operator_edit_and_recovery(self):
         original, current = self.managed_edit(operator=True)

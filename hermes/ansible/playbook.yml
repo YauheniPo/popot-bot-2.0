@@ -252,6 +252,28 @@
         fail_msg: Tailscale Serve requires a non-empty vps_tailscale.serve.services list.
       when: vps_deploy.features.tailscale | bool
 
+    - name: Validate private gateway Webapp ports
+      ansible.builtin.assert:
+        that:
+          - vps_gateway_webapp.port is integer
+          - vps_gateway_webapp.https_port is integer
+          - 1024 < vps_gateway_webapp.port < 65536
+          - 1024 < vps_gateway_webapp.https_port < 65536
+          - >-
+            vps_gateway_webapp.port not in
+            ([vps_workspace_ui.port, vps_workspace_ui.api_port,
+              vps_observability.dashboard.port, vps_observability.grafana.port,
+              vps_observability.prometheus.port, vps_observability.node_exporter.port,
+              vps_vscode.host_port, vps_searxng.host_port] | map('int') | list)
+          - vps_gateway_webapp.https_port != (vps_workspace_ui.port | int)
+          - vps_gateway_webapp.https_port not in (vps_tailscale.serve.services | map(attribute='port') | map('int') | list)
+        fail_msg: Gateway Webapp requires an unused loopback port and an unused Tailscale HTTPS port.
+      when:
+        - hermes_enable_tailscale | bool
+        - vps_tailscale.serve.enabled | bool
+        - vps_gateway_webapp.enabled | bool
+        - hermes_deploy_mode != 'runtime-only'
+
     - name: Install rsync and curl for bundle sync and deployment notifications
       ansible.builtin.apt:
         name:
@@ -892,10 +914,6 @@
           ansible.builtin.import_tasks: tasks/network.yml
           when: hermes_deploy_mode != 'runtime-only'
 
-        - name: Configure private Tailscale web services
-          ansible.builtin.import_tasks: tasks/tailscale-serve.yml
-          when: hermes_deploy_mode != 'runtime-only'
-
         - name: Stop the gateway before restoring a backup
           ansible.builtin.systemd_service:
             name: "{{ hermes_gateway_service }}"
@@ -1262,6 +1280,10 @@
                 - hermes_host_admin_enabled | bool
                 - vps_deploy.features.vscode_server | default(false) | bool
                 - hermes_deploy_mode != 'runtime-only'
+
+            - name: Configure private Tailscale web services
+              ansible.builtin.import_tasks: tasks/tailscale-serve.yml
+              when: hermes_deploy_mode != 'runtime-only'
           rescue:
             # Failure variables may omit _ansible_no_log even for protected
             # tasks. Forward only metadata, never msg/stdout/stderr.

@@ -81,7 +81,7 @@ If the VPS already runs the pinned Hermes version, apply runtime changes from
 the repository root (`popot-bot-2.0`). Enter the Ansible Vault password when prompted.
 
 ```bash
-ANSIBLE_CONFIG=hermes/ansible/ansible.cfg ansible-playbook -i hermes/ansible/inventory.ini hermes/ansible/playbook.yml -e hermes_deploy_mode=runtime-only --ask-vault-pass
+ANSIBLE_CONFIG=hermes/ansible/ansible.cfg ansible-playbook -i hermes/ansible/inventory.ini hermes/ansible/playbook.yml -e hermes_deploy_mode=full --ask-vault-pass
 ```
 
 ### 2. Run the Telegram User Info Bot locally

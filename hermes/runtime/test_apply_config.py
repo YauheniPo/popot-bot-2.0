@@ -461,6 +461,18 @@ class ApplyConfigTests(unittest.TestCase):
         settings['vps_deploy']['features']['workspace_ui'] = False
         self.assertNotIn(endpoint, apply_config.web_and_serve_assets(settings)[1])
 
+    def test_manual_bootstrap_preserves_the_registered_gateway_webapp_endpoint(self) -> None:
+        settings = apply_config.load_settings(MODULE_PATH.parent.parent / 'config/vps-defaults.yml')
+        webapp = settings['vps_gateway_webapp']
+        endpoint = f"https {webapp['https_port']} http://127.0.0.1:{webapp['port']}"
+        self.assertNotIn(endpoint, apply_config.web_and_serve_assets(settings)[1])
+        self.assertIn(endpoint, apply_config.web_and_serve_assets(settings, webapp_registered=True)[1])
+        settings['vps_tailscale']['serve']['services'].append({
+            'protocol': 'http', 'port': webapp['https_port'], 'target': f"http://127.0.0.1:{webapp['port']}",
+        })
+        with self.assertRaisesRegex(ValueError, 'overlap'):
+            apply_config.web_and_serve_assets(settings, webapp_registered=True)
+
     def test_workspace_preserves_existing_operator_settings_but_not_security(self) -> None:
         settings = {
             'vps_deploy': {'features': {'workspace_ui': True}},

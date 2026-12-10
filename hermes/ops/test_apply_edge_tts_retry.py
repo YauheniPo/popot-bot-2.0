@@ -58,6 +58,15 @@ class ApplyEdgeTtsRetryTests(unittest.TestCase):
                     self.assertEqual(provider.await_count, count)
                     self.assertEqual(sleep.await_count, count - 1)
 
+    def test_retire_patch_preserves_modified_and_unrelated_source(self) -> None:
+        for old, new in apply_edge_tts_retry.PATCHES:
+            with self.subTest(anchor=old.splitlines()[0]):
+                modified = new.replace("range(3)", "range(4)", 1)
+                self.assertEqual(apply_edge_tts_retry.retire_patch(old, modified), modified)
+                self.assertEqual(apply_edge_tts_retry.retire_patch("# unrelated\n", new), new)
+                self.assertEqual(apply_edge_tts_retry.retire_patch(old, new + new), new + new)
+                self.assertEqual(apply_edge_tts_retry.retire_patch(old, new + "# operator\n"), old + "# operator\n")
+
     def test_main_reports_success_already_patched_and_changed_upstream(self) -> None:
         for source, message in (
             (apply_edge_tts_retry.OLD, "installed Edge TTS transient retry"),

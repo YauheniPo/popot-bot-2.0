@@ -533,7 +533,7 @@ _PATCHES: list[tuple[str, str, str, str]] = [
         _PREFIX + " competitor silent checkpoint",
         '''    if not d.should_deliver:
         return
-    d.unresolved_origin = (
+    d.unresolved_origin = _origin_unresolved(job, for_failure=not d.success)
 ''',
         '''    if not d.should_deliver:
         # Local Hermes: competitor silent checkpoint
@@ -546,7 +546,7 @@ _PATCHES: list[tuple[str, str, str, str]] = [
                 if not fence.transport_cancelled():
                     competitor_guard.commit()
         return
-    d.unresolved_origin = (
+    d.unresolved_origin = _origin_unresolved(job, for_failure=not d.success)
 ''',
     ),
     (
@@ -693,11 +693,12 @@ def _latest_job_output_excerpt(job_id: str, max_chars: int = 2000, *, output_fil
     (
         _CRONJOB_TOOLS_PATH,
         _PREFIX + " manual run successful output only",
-        '''    excerpt = _latest_job_output_excerpt(job_id)
+        '''    excerpt = _latest_job_output_excerpt(job_id) if reached_nobody else None
 ''',
         '''    # Local Hermes: manual run successful output only
+    may_show_output = reached_nobody and outcome not in ("delivered", "queued", "unverified")
     excerpt = (_latest_job_output_excerpt(job_id, output_file=res.get("output_file"))
-               if res.get("success") and res.get("execution_status") == "completed" else None)
+               if may_show_output and res.get("success") and res.get("execution_status") == "completed" else None)
 ''',
     ),
     (
@@ -974,13 +975,9 @@ class GatewayTurnPersistenceMixin:
     (
         _HERMES_CLI_COMMANDS_PATH,
         _PREFIX + " model_global CommandDef",
-        '''    CommandDef("model", "Switch model (session-scoped; --global to persist)", "Configuration",
-               args_hint="[model|reset] [--provider name] [--reasoning level] [--global|--session] [--refresh]",
-               busy_policy="reject", busy_handler="model", desktop="hidden"),
+        '''               busy_policy="reject", busy_handler="model", desktop="hidden"),
 ''',
-        '''    CommandDef("model", "Switch model (session-scoped; --global to persist)", "Configuration",
-               args_hint="[model|reset] [--provider name] [--reasoning level] [--global|--session] [--refresh]",
-               busy_policy="reject", busy_handler="model", desktop="hidden"),
+        '''               busy_policy="reject", busy_handler="model", desktop="hidden"),
     # Local Hermes: model_global CommandDef
     CommandDef("model_global", "Set the global default model for all topics/sessions", "Configuration",
                args_hint="[model] [--provider name]",
@@ -991,11 +988,11 @@ class GatewayTurnPersistenceMixin:
         _HERMES_CLI_COMMANDS_PATH,
         _PREFIX + " gw-restart canonical",
         '''    CommandDef("restart", "Gracefully restart the gateway after draining active runs", "Session",
-               gateway_only=True, busy_policy="dispatch", desktop="terminal"),
+               gateway_only=True, busy_policy="dispatch", desktop="messaging"),
 ''',
         '''    # Local Hermes: gw-restart canonical
     CommandDef("gw-restart", "Gracefully restart the gateway after draining active runs", "Session",
-               gateway_only=True, busy_policy="dispatch", desktop="terminal",
+               gateway_only=True, busy_policy="dispatch", desktop="messaging",
                aliases=("restart", "gw_restart")),
 ''',
     ),
@@ -1115,9 +1112,9 @@ class GatewayTurnPersistenceMixin:
     (
         _GATEWAY_BUSY_PATH,
         _PREFIX + " model_global route",
-        '''        "approvals", "model", "codex-runtime", "personality", "suggestions", "save", "retry",
+        '''        "approvals", "model", "personality", "suggestions", "save", "retry",
 ''',
-        '''        "approvals", "model", "codex-runtime", "personality", "suggestions", "save", "retry",
+        '''        "approvals", "model", "personality", "suggestions", "save", "retry",
         # Local Hermes: model_global route
         "model_global",
 ''',
@@ -1127,13 +1124,15 @@ class GatewayTurnPersistenceMixin:
         # The custom canonical name needs both a name entry and a method alias.
         _GATEWAY_BUSY_PATH,
         _PREFIX + " gw-restart route",
-        '''    _COMMAND_HANDLER_ALIASES = {"bg": "_handle_background_command", "sethome": "_handle_set_home_command"}
+        '''    _COMMAND_HANDLER_ALIASES = {"bg": "_handle_background_command", "sethome": "_handle_set_home_command",
+                                "platforms": "_handle_platform_command"}
     # Ordinary slash handlers shared by idle and busy dispatch.
     _PLAIN_COMMANDS = (
 ''',
         '''    # Local Hermes: gw-restart route
     _COMMAND_HANDLER_ALIASES = {
         "bg": "_handle_background_command", "sethome": "_handle_set_home_command",
+        "platforms": "_handle_platform_command",
         "gw-restart": "_handle_restart_command",
     }
     # Ordinary slash handlers shared by idle and busy dispatch.
@@ -1321,14 +1320,12 @@ class GatewayTurnPersistenceMixin:
         _PREFIX + " doctor CommandDef",
         '''    CommandDef("status", "Show session, model, token, and context info", "Session",
                busy_policy="dispatch"),
-    CommandDef("egress", "Show Docker egress proxy status", "Session",
 ''',
         '''    CommandDef("status", "Show session, model, token, and context info", "Session",
                busy_policy="dispatch"),
     # Local Hermes: doctor CommandDef
     CommandDef("doctor", "Run read-only Hermes diagnostics", "Info",
                gateway_only=True, busy_policy="dispatch"),
-    CommandDef("egress", "Show Docker egress proxy status", "Session",
 ''',
     ),
     (
@@ -1396,9 +1393,9 @@ class GatewayTurnPersistenceMixin:
     (
         _GATEWAY_BUSY_PATH,
         _PREFIX + " doctor route",
-        '''        "commands", "profile", "login", "update", "version", "autoprune",
+        '''        "profile", "login", "update", "version", "autoprune",
 ''',
-        '''        "commands", "profile", "login", "update", "version", "autoprune",
+        '''        "profile", "login", "update", "version", "autoprune",
         # Local Hermes: doctor route
         "doctor",
 ''',
@@ -1408,11 +1405,9 @@ class GatewayTurnPersistenceMixin:
         _PREFIX + " telegram usage ranking",
         # Leave every configured/default priority tier intact; rank by usage
         # only after all upstream priority tiers have declined the candidate.
-        '''                return (tier, indexes[table], stable_index)
-        return (len(tiers), 0, stable_index)
+        '''        return (len(tiers), 0, stable_index)
 ''',
-        '''                return (tier, indexes[table], stable_index)
-        # Local Hermes: telegram usage ranking
+        '''        # Local Hermes: telegram usage ranking
         return (len(tiers), -_telegram_command_usage_count(final_name), stable_index)
 ''',
     ),
@@ -1551,7 +1546,7 @@ def _clamp_command_names(
     (
         _TELEGRAM_ADAPTER_PATH,
         _PREFIX + " telegram usage refresh",
-        '''    def _effective_update_message(self, update: Update) -> Optional[Message]:
+        '''    _effective_update_message = staticmethod(effective_update_message)
 ''',
         '''    def _record_telegram_command_usage(self, text: str) -> None:
         """Persist authorized slash-command usage and coalesce menu refreshes."""
@@ -1609,7 +1604,7 @@ def _clamp_command_names(
                 self._command_menu_usage_refresh_task = None
 
     # Local Hermes: telegram usage refresh
-    def _effective_update_message(self, update: Update) -> Optional[Message]:
+    _effective_update_message = staticmethod(effective_update_message)
 ''',
     ),
     (
@@ -1679,7 +1674,7 @@ _PATCHES.extend([
 ''',
     ),
     (
-        "toolsets.py", _PREFIX + " cron skill readers",
+        "tools/toolsets.py", _PREFIX + " cron skill readers",
         '    "skills": _ts(\n',
         '''    # Local Hermes: cron skill readers
     "cron-skills": _ts("Read skill instructions for attached cron skills", ["skills_list", "skill_view"]),
@@ -1774,7 +1769,7 @@ _PATCHES.extend([
         # explicit task chain (including []) keeps its upstream semantics.
         return _try_main_fallback_chain(
             task, failed_provider, reason=reason, failed_model=failed_model,
-            failed_base_url=failed_base_url, failure_scope=failure_scope,
+            failed_base_url=failed_base_url, failure_scope=failure_scope, skip_lanes=skip_lanes,
         )
     chain = task_config.get("fallback_chain")
 ''',
@@ -2015,7 +2010,7 @@ _FALLBACK_POLICY = (
 _PATCHES.extend([
     (
         "gateway/run_config_loaders.py", _PREFIX + " fallback live config",
-        '''        if getattr(agent, "_fallback_activated", False) and rate_limited_until > time.monotonic():
+        '''        if getattr(agent, "_fallback_activated", False) and rate_limited_until > hermes_time.deadline_clock():
             return
         old_chain = list(getattr(agent, "_fallback_chain", []) or [])
 ''',
@@ -2024,7 +2019,7 @@ _PATCHES.extend([
         # still affect the next turn, including /fallback off.
         old_chain = list(getattr(agent, "_fallback_chain", []) or [])
         if (new_chain == old_chain and getattr(agent, "_fallback_activated", False)
-                and rate_limited_until > time.monotonic()):
+                and rate_limited_until > hermes_time.deadline_clock()):
             return
         if new_chain != old_chain:
             agent._fallback_index = 0
@@ -2135,7 +2130,7 @@ _PATCHES.extend([
         _CRON_SCHEDULER_DELIVERY_PATH, _PREFIX + " digest feedback loader",
         '''    from gateway.config import load_gateway_config
 
-    # Wrap with header/footer unless cron.wrap_response: false.
+    # user_cfg is loaded either way: the wrap decision and the delivery settings below reuse it.
 ''',
         '''    # Local Hermes: digest feedback loader
     digest_skills = job.get("skills") or job.get("skill") or []
@@ -2164,20 +2159,22 @@ _PATCHES.extend([
 
     from gateway.config import load_gateway_config
 
-    # Wrap with header/footer unless cron.wrap_response: false.
+    # user_cfg is loaded either way: the wrap decision and the delivery settings below reuse it.
 ''',
     ),
     (
         _CRON_SCHEDULER_DELIVERY_PATH, _PREFIX + " digest card prerequisites",
-        '''    delivery_errors = []
+        '''    delivery_errors = list(skipped)
+    reached = 0  # targets that received the text (bot chat / room / local count when error-free)
     suppressed_targets = 0  # local: `job` is snapshotted into durable deferred records mid-loop
 ''',
-        '''    delivery_errors = []
+        '''    delivery_errors = list(skipped)
     # Local Hermes: digest card prerequisites
     digest_target_ok = (digest_cards_path is not None and sum(
         target["platform"] == "telegram" for target in targets) == 1)
     if digest_cards_path is not None and not digest_target_ok:
         return "digest cards require exactly one Telegram delivery target; summary was not sent"
+    reached = 0  # targets that received the text (bot chat / room / local count when error-free)
     suppressed_targets = 0  # local: `job` is snapshotted into durable deferred records mid-loop
 ''',
     ),
@@ -2185,13 +2182,9 @@ _PATCHES.extend([
         _CRON_SCHEDULER_DELIVERY_PATH, _PREFIX + " digest card delivery",
         '''        target_errors: list = []
         delivered = t.live_adapter_ready and _deliver_via_live_adapter(
-            t, cleaned_delivery_content, media_files,
-            target_errors=target_errors, delivery_errors=delivery_errors,
-            unverified_targets=unverified_targets,
-        )
-        if not delivered:
-            _deliver_standalone(
-                t, cleaned_delivery_content, media_files, target_errors, delivery_errors)
+            t, cleaned_delivery_content, media_files, target_errors=target_errors,
+            delivery_errors=delivery_errors, unverified_targets=unverified_targets)
+        reached += bool(delivered or _deliver_standalone(t, cleaned_delivery_content, media_files, target_errors, delivery_errors))
 
     # Filter-time drops apply to every target; report them once. A run whose every target was
 ''',
@@ -2221,6 +2214,7 @@ _PATCHES.extend([
             news, separator, details = cleaned_delivery_content.partition("\\n\\nCronjob Response: ")
             if separator:
                 parts = [news, "Cronjob Response: " + details]
+        target_reached = False
         for part in parts:
             if job.get("_competitor_split_report") and not for_failure:
                 t.mirror_text = part
@@ -2229,9 +2223,9 @@ _PATCHES.extend([
                 target_errors=target_errors, delivery_errors=delivery_errors,
                 unverified_targets=unverified_targets,
             )
-            if not delivered:
-                _deliver_standalone(
-                    t, part, media_files, target_errors, delivery_errors)
+            target_reached |= bool(delivered or _deliver_standalone(
+                t, part, media_files, target_errors, delivery_errors))
+        reached += target_reached
 
     # Filter-time drops apply to every target; report them once. A run whose every target was
 ''',

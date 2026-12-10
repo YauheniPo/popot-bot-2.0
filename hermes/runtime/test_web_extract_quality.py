@@ -46,12 +46,12 @@ class WebExtractQualityTests(unittest.TestCase):
         modules = {
             'tools': ModuleType('tools'),
             'tools.tool_backend_helpers': SimpleNamespace(selection_error=mock.Mock(), selection_exists=mock.Mock()),
-            'tools.url_safety': SimpleNamespace(normalize_url_for_request=lambda url: url,
+            'utils.url_safety': SimpleNamespace(normalize_url_for_request=lambda url: url,
                                                 async_is_safe_url=mock.AsyncMock(return_value=True)),
             'tools.web_tools_rescue': SimpleNamespace(_rescue_eligible=self.eligible, _rescue_extract=self.rescue),
             'tools.web_tools': SimpleNamespace(_load_web_config=lambda: {}),
             'tools.website_policy': SimpleNamespace(check_website_access=lambda url: None),
-            'tools.spill_safety': SimpleNamespace(write_text_exclusive=lambda path, text, **kw: path.write_text(text)),
+            'utils.spill_safety': SimpleNamespace(write_text_exclusive=lambda path, text, **kw: path.write_text(text)),
             'utils': SimpleNamespace(atomic_json_write=lambda path, data, **kw: path.write_text(json.dumps(data))),
             'plugins.web._common': SimpleNamespace(),
             'plugins.web.keyless_mcp': SimpleNamespace(
@@ -103,7 +103,7 @@ class WebExtractQualityTests(unittest.TestCase):
         self.assertEqual(result, [good, rescued, missing])
         self.rescue.assert_called_once_with('firecrawl', [B], [limited])
         provider.extract.assert_awaited_once_with([A, B, C], format='markdown')
-        # Upstream 0.22.6 never caches a batch after any backend rescue.
+        # A rescued batch does not enter the original backend's cache.
         put.assert_not_called()
 
     def test_rescue_disabled_or_already_keyless_does_not_switch_backend(self):
@@ -164,7 +164,7 @@ class WebExtractQualityTests(unittest.TestCase):
         ring.extract_with_failover.assert_called_once_with('firecrawl', [B])
         self.assertIn('consent', results[1]['error'])
         self.assertEqual(results[1]['content'], '')
-        # Upstream 0.22.6 never caches a batch after any backend rescue.
+        # A rescued batch does not enter the original backend's cache.
         put.assert_not_called()
 
     def test_whole_batch_rescue_still_works_without_caching_and_checks_page_quality(self):

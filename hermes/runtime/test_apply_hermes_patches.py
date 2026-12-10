@@ -203,7 +203,7 @@ class ApplyHermesPatchesTests(unittest.TestCase):
                       "targets": [{"platform": "telegram"}],
                       "t": SimpleNamespace(where="telegram", live_adapter_ready=True),
                       "cleaned_delivery_content": "summary", "media_files": [],
-                      "delivery_errors": [], "unverified_targets": [],
+                      "delivery_errors": [], "unverified_targets": [], "reached": 0,
                       "_deliver_standalone": mock.Mock(),
                       "_deliver_via_live_adapter": lambda *a, **kw: events.append("summary") or True}
                 code = "for target in targets:\n" + patch[3]
@@ -212,6 +212,7 @@ class ApplyHermesPatchesTests(unittest.TestCase):
                     exec(code, ns)
                 self.assertEqual(events, ["cards"] if failure else ["cards", "summary"])
                 self.assertEqual(bool(ns["delivery_errors"]), failure)
+                self.assertEqual(ns["reached"], 0 if failure else 1)
                 ns["_deliver_standalone"].assert_not_called()
 
     def test_digest_card_failure_retains_safe_reason_in_cron_delivery_status(self):
@@ -956,7 +957,7 @@ class ApplyHermesPatchesTests(unittest.TestCase):
         # Usage ordering applies only to the last-resort tier: upstream's
         # configured-priority and default tiers stay above it, so a pinned
         # command can never be pushed below an unpinned one by usage counts.
-        self.assertIn("return (tier, indexes[table], stable_index)", ranking)
+        self.assertIn("return (len(tiers),", ranking)
         self.assertIn("-_telegram_command_usage_count(final_name)", ranking)
         self.assertIn("def _telegram_command_usage_count", state)
         self.assertIn("telegram-command-usage.json", state)

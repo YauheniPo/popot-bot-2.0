@@ -80,7 +80,7 @@ class ReconciliationPlaybookTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config = root / 'config.yaml'
-            config.write_text('web: {search_backend: searxng}\npersonal: {keep: true}\n')
+            config.write_text('web: {search_backend: searxng}\nwebapp: {custom: keep}\npersonal: {keep: true}\n')
             config.chmod(0o600)
             reads = [
                 {'ansible.builtin.stat': {'path': str(config)}, 'register': 'hermes_config_file'},
@@ -97,6 +97,11 @@ class ReconciliationPlaybookTests(unittest.TestCase):
                     'content': "# native formatting\n{{ hermes_existing_config | to_json }}\n"}},
             ] + reads + [install, {'ansible.builtin.assert': {'that': [
                 'not configuration_write.changed', "hermes_existing_config.web.search_backend == 'searxng'",
+                'hermes_existing_config.webapp.enabled',
+                "hermes_existing_config.webapp.host == '127.0.0.1'",
+                'hermes_existing_config.webapp.port == vps_gateway_webapp.port',
+                'hermes_existing_config.webapp.public_url == hermes_webapp_public_url',
+                "hermes_existing_config.webapp.custom == 'keep'",
                 'hermes_existing_config.personal.keep',
             ]}}]
             tasks += [{'ansible.builtin.file': {'path': str(config), 'mode': '0644'}}] + reads + [install]
@@ -107,6 +112,8 @@ class ReconciliationPlaybookTests(unittest.TestCase):
                                                    'web': {'search_backend': 'auto'}},
                          'hermes_external_skill_dirs': [], 'vps_hermes': {'config': {}},
                          'vps_deploy': {'features': {'workspace_ui': False}},
+                         'vps_gateway_webapp': {'port': 19120},
+                         'hermes_webapp_public_url': 'https://host.example.ts.net:19119',
                          'vps_runtime': {'capabilities': {'searxng_search': {'set': {'web.search_backend': 'searxng'}}}},
                          'hermes_runtime_capabilities': ['searxng_search']}
             result = run_play(root, tasks, variables, [
@@ -114,30 +121,94 @@ class ReconciliationPlaybookTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(config.stat().st_mode & 0o777, 0o600)
 
-    def test_matching_serve_state_never_resets_or_republishes(self):
+    def test_failed_webapp_registration_keeps_the_existing_configuration(self):
+        source = yaml.safe_load((ANSIBLE / 'tasks/runtime.yml').read_text())
+        selected = {'Apply the managed Hermes model and voice configuration',
+                    'Register the gateway Webapp separately from the Dashboard'}
+        tasks = [task for task in source if task['name'] in selected]
+        configure = next(task for task in tasks if task['name'].startswith('Apply '))
+        configure['ansible.builtin.copy']['group'] = grp.getgrgid(os.getgid()).gr_name
+        initial = 'webapp: {enabled: false}\npersonal: {keep: true}\n'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / 'config.yaml'
+            config.write_text(initial)
+            config.chmod(0o600)
+            cli = root / 'hermes'
+            cli.write_text('#!/bin/sh\n'
+                           'if [ "$2" = register ]; then\n'
+                           '  printf "%s\\n" "You\x27re not logged into Nous Portal." "sensitive-fixture-output"\n'
+                           '  exit 1\n'
+                           'fi\n'
+                           'touch "$(dirname "$0")/build-attempted"\n')
+            cli.chmod(0o700)
+            tasks = [
+                {'ansible.builtin.stat': {'path': str(config)}, 'register': 'hermes_config_file'},
+                {'ansible.builtin.slurp': {'src': str(config)}, 'register': 'hermes_config_contents'},
+            ] + tasks
+            variables = {'hermes_home': directory, 'hermes_user_home': directory, 'hermes_bin': str(cli),
+                         'hermes_user': pwd.getpwuid(os.getuid()).pw_name,
+                         'hermes_managed_config': {'model': {'provider': 'fixture', 'default': 'fixture'}},
+                         'hermes_existing_config': yaml.safe_load(initial), 'hermes_external_skill_dirs': [],
+                         'hermes_runtime_capabilities': [], 'vps_runtime': {'capabilities': {}},
+                         'vps_hermes': {'config': {}},
+                         'vps_deploy': {'features': {'workspace_ui': False}}, 'vps_gateway_webapp': {'port': 19120},
+                         'hermes_webapp_public_url': 'https://host.example.ts.net:19119'}
+            result = run_play(root, tasks, variables, [
+                {'name': 'restart Hermes gateway', 'ansible.builtin.debug': {'msg': 'restart requested'}}])
+            log = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, log)
+            self.assertEqual(config.read_text(), initial)
+            self.assertIn('The Hermes service account has no usable Nous Portal login.', log)
+            self.assertNotIn('sensitive-fixture-output', log)
+            self.assertFalse((root / 'build-attempted').exists())
+
+    def test_serve_publishes_the_webapp_with_old_routes_and_is_idempotent(self):
         services = [{'name': 'dashboard', 'protocol': 'https', 'port': 443, 'target': 'http://127.0.0.1:9119'}]
-        all_services = services + [{'protocol': 'https', 'port': 3002, 'target': 'http://127.0.0.1:3002'}]
-        current = {'TCP': {str(s['port']): {'HTTPS': True} for s in all_services},
-                   'Web': {f"host.example.ts.net:{s['port']}": {'Handlers': {'/': {'Proxy': s['target']}}}
-                           for s in all_services}}
+        webapp = {'port': 19120, 'https_port': 19119}
+        all_services = services + [
+            {'protocol': 'https', 'port': 3002, 'target': 'http://127.0.0.1:3002'},
+            {'protocol': 'https', 'port': webapp['https_port'], 'target': f"http://127.0.0.1:{webapp['port']}"},
+        ]
+        expected = {'TCP': {str(s['port']): {'HTTPS': True} for s in all_services},
+                    'Web': {f"host.example.ts.net:{s['port']}": {'Handlers': {'/': {'Proxy': s['target']}}}
+                            for s in all_services}}
         tasks = yaml.safe_load((ANSIBLE / 'tasks/tailscale-serve.yml').read_text())
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             command = root / 'tailscale'
+            state = root / 'serve.json'
+            state.write_text(json.dumps({
+                'TCP': {key: value for key, value in expected['TCP'].items() if key != str(webapp['https_port'])},
+                'Web': {key: value for key, value in expected['Web'].items() if not key.endswith(f":{webapp['https_port']}")},
+            }))
             command.write_text('#!' + sys.executable + '\n' +
-                'import json, sys\n' +
-                'replies = ' + repr({'ip -4': '100.64.0.1', 'serve status --json': json.dumps(current),
-                                    'status --json': json.dumps({'Self': {'DNSName': 'host.example.ts.net.'}})}) + '\n' +
-                "key = ' '.join(sys.argv[1:])\n" +
-                "if key not in replies: sys.exit('Unexpected mutation: ' + key)\n" +
-                'print(replies[key])\n')
+                'import json, sys\nfrom pathlib import Path\n' +
+                f'state = Path({str(state)!r})\n' +
+                "match sys.argv[1:]:\n"
+                "    case ['ip', '-4']: print('100.64.0.1')\n"
+                "    case ['status', '--json']: print(json.dumps({'Self': {'DNSName': 'host.example.ts.net.'}}))\n"
+                "    case ['serve', 'status', '--json']: print(state.read_text())\n"
+                "    case ['serve', 'reset']: state.write_text(json.dumps({'TCP': {}, 'Web': {}}))\n"
+                "    case ['serve', '--bg', flag, target]:\n"
+                "        port = flag.removeprefix('--https=')\n"
+                "        current = json.loads(state.read_text())\n"
+                "        current['TCP'][port] = {'HTTPS': True}\n"
+                "        current['Web'][f'host.example.ts.net:{port}'] = {'Handlers': {'/': {'Proxy': target}}}\n"
+                "        state.write_text(json.dumps(current))\n"
+                "    case _: sys.exit('Unexpected command')\n")
             command.chmod(0o700)
             for task in tasks:
                 if 'ansible.builtin.command' in task:
                     task['environment'] = {'PATH': str(root) + os.pathsep + os.environ['PATH']}
-            result = run_play(root, tasks, {'hermes_enable_tailscale': True,
+            variables = {'hermes_enable_tailscale': True,
                 'vps_tailscale': {'serve': {'enabled': True, 'services': services}},
-                'vps_deploy': {'features': {'workspace_ui': True}}, 'vps_workspace_ui': {'port': 3002}})
+                'vps_gateway_webapp': webapp, 'hermes_webapp_public_url': 'https://host.example.ts.net:19119',
+                'vps_deploy': {'features': {'workspace_ui': True}}, 'vps_workspace_ui': {'port': 3002}}
+            result = run_play(root, tasks, variables)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(state.read_text()), expected)
+            result = run_play(root, tasks, variables)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('changed=0', result.stdout)
 

@@ -222,7 +222,8 @@ sudo systemctl restart hermes-gateway.service
   и 10 subagents; повторяющиеся ошибки останавливаются hard-stop механизмом.
   `tool_loop_guardrails.warn_after.exact_failure: 1` предупреждает после первой
   ошибки, `hard_stop_after.exact_failure: 4` разрешает до четырёх неудачных
-  одинаковых вызовов; следующий блокируется. Лимит ошибок одного tool с разными
+  одинаковых вызовов. Следующий вызов блокируется, а агент получает предложение
+  изменить подход и может продолжить работу. Лимит ошибок одного tool с разными
   аргументами остаётся 6. После ошибки `patch`/`write_file` managed runtime
   добавляет подсказку: перечитать цель через `read_file`, для репозитория сверить HEAD/diff,
   проверить, не применена ли правка уже, и повторить только исправленный вызов.
@@ -1016,6 +1017,7 @@ Tailscale означало бы риск потерять доступ к VPS. �
 адреса через Tailscale Serve для локальных web-сервисов VPS:
 
 - `https://your-hermes-host.tailnet-example.ts.net/` — Hermes Dashboard;
+- `https://your-hermes-host.tailnet-example.ts.net:9119/` — Hermes Webapp;
 - `https://your-hermes-host.tailnet-example.ts.net:3000` — Grafana;
 - `https://your-hermes-host.tailnet-example.ts.net:9090` — Prometheus;
 - `https://your-hermes-host.tailnet-example.ts.net:3001` — code-server;
@@ -1080,7 +1082,7 @@ Tailscale-доступа временно задайте `lock_public_ssh: false
 
 ### Управляемое обновление и автоподъём
 
-Текущий VPS pin — стабильный [Hermes 0.22.6](https://github.com/NousResearch/hermes-agent/releases/tag/v0.22.6).
+Текущий VPS pin — стабильный [Hermes 1.0.0](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.0).
 Commit и SHA-256 installer берутся только из `vps_deploy.hermes_source`.
 Preflight в Ansible и `deploy-hermes.sh` допускает стабильные release tags `vMAJOR.MINOR.PATCH` и прежние
 `vYYYY.M.D`; ветки и prerelease-теги не принимаются.
@@ -1099,6 +1101,12 @@ Backup исключает восстанавливаемые PM runtime-ката
 backup учитывает политику установленной старой версии. После обновления
 проверяется также наличие ранее сохранённых файлов, даже если новый backup
 исключает их каталог.
+В 1.0.0 из новых архивов также исключаются снапшоты provider plugins, логи
+WhatsApp bridge, служебные каталоги хоста и временные файлы текущего backup.
+Верификатор определяет политику по установленному checkout.
+При сверке живого состояния допускается штатный сброс маркера проверки
+обновлений плагинов и ротация PM-квитанций, если сохранились 20 более новых.
+Предустановочный архив по-прежнему проверяется по полному списку файлов.
 Для `competitor_digest` и `ai_digest` исследование, repair и прямая доставка
 остаются в одном cron worker, удерживающем artifact lock: checkpoint фиксируется
 только после подтверждённой отправки. Общая модель из чата сохраняет managed
@@ -1111,8 +1119,9 @@ Edge TTS retry оборачивает новый provider entry point, сохр�
 После проверки SHA-256 скачанного installer managed deploy адаптирует его
 Git-update: существующий checkout переключается сразу на pinned commit, без
 промежуточного обновления `main`, и лишь затем восстанавливаются локальные правки.
-Перед сменой commit точные зарегистрированные managed-патчи снимаются и затем
-применяются в редакции для нового upstream. Исходное tracked-дерево сохраняется
+Перед сменой commit снимаются точные зарегистрированные managed-патчи и
+проверенный блок Edge TTS retry, который устанавливается отдельным скриптом.
+Затем патчи применяются в редакции для нового upstream. Исходное tracked-дерево сохраняется
 в `refs/hermes-managed/pre-upgrade/<timestamp>` внутри checkout. Его можно
 просмотреть через `git show <ref>:<path>`; refs не удаляются автоматически.
 Пользовательские изменения вне этих блоков и untracked-файлы проходят через stash.
@@ -1137,7 +1146,8 @@ Azure CI задаёт `ANSIBLE_LOCAL_TEMP` только для своего аг
 upstream commit (не на установленном Hermes с личными данными):
 
 ```bash
-HERMES_UPSTREAM_DIR=/path/to/hermes-agent python3.11 -m unittest \
+HERMES_UPSTREAM_DIR=/path/to/hermes-agent PYTHONPATH=/path/to/hermes-agent \
+  python3.11 -m unittest \
   hermes.runtime.test_hermes_upstream -v
 ```
 
@@ -1251,7 +1261,7 @@ UFW сохраняет корректные правила и default policies. 
 private SSH allow ставится перед public SSH deny отдельно для IPv4 и IPv6;
 остальные правила сохраняются, результат проверяется перед продолжением deploy.
 Tailscale Serve сбрасывается и публикуется заново только при отличии полного
-набора endpoints, включая Workspace. Сверка учитывает hostname, protocol,
+набора endpoints, включая Workspace и Webapp. Сверка учитывает hostname, protocol,
 upstream, лишние routes и публичный Funnel; ошибка чтения не считается пустой
 конфигурацией. После изменения выполняется повторная проверка Serve.
 Ansible использует `ansible_facts` без зависимости от автоматической инъекции
@@ -1285,6 +1295,23 @@ gateway остановленным для безопасного ручного 
 в `/home/hermes/hermes-backups/pre-deploy-*`. После применения config, ops и
 timers Ansible перезапускает включённый gateway последней изменяющей операцией,
 а затем проверяет, что service находится в состоянии `active`.
+
+В `full` и `config-only` деплоях с активным Gateway и подключённым Tailscale
+Ansible также настраивает **Hermes Webapp**, браузерный интерфейс Hermes Desktop.
+Существующий `hermes-gateway.service` обслуживает его на `127.0.0.1:9120`.
+Tailscale Serve открывает HTTPS **9119** внутри tailnet. Оба порта берутся из
+`vps_gateway_webapp`. Существующие маршруты Dashboard на **443** и Workspace на
+**3002** работают параллельно.
+
+Для первого развёртывания Webapp сервисный пользователь Hermes должен быть
+авторизован в Nous Portal (`hermes auth add nous --type oauth` на VPS от имени
+сервисного пользователя). Playbook регистрирует отдельный OAuth callback для
+HTTPS-адреса, затем собирает Webapp из закреплённого релиза и включает его.
+Если Nous требует повторного входа, playbook выдаёт причину и останавливается
+до сборки, включения и публикации Webapp. После сборки playbook проверяет
+перенаправление на страницу входа перед публикацией. После
+деплоя откройте Webapp по HTTPS и войдите через Nous. У Tailscale-клиента должен
+быть доступ к `vps_gateway_webapp.https_port` по политике tailnet.
 
 В конфигурации также включён [Hermes Workspace](workspace-ui/README.md):
 отдельная приватная панель/Office поверх существующего gateway и общего

@@ -291,6 +291,113 @@
       }}
   no_log: true
 
+- name: Prepare the private gateway Webapp
+  when:
+    - hermes_deploy_mode != 'runtime-only'
+    - hermes_gateway_enabled | bool
+    - hermes_enable_tailscale | bool
+    - vps_tailscale.serve.enabled | bool
+    - vps_gateway_webapp.enabled | bool
+  block:
+    - name: Read the tailnet identity for the gateway Webapp
+      ansible.builtin.command:
+        argv: [tailscale, status, --json]
+      register: hermes_webapp_tailnet
+      changed_when: false
+      failed_when: false
+      timeout: 30
+
+    - name: Set the gateway Webapp HTTPS origin
+      vars:
+        tailnet: "{{ hermes_webapp_tailnet.stdout | from_json }}"
+        dns_name: "{{ tailnet.Self.DNSName | default('') | regex_replace('\\.$', '') }}"
+      ansible.builtin.set_fact:
+        hermes_webapp_public_url: "https://{{ dns_name }}:{{ vps_gateway_webapp.https_port }}"
+      when:
+        - hermes_webapp_tailnet.rc | default(1) == 0
+        - tailnet.BackendState == 'Running'
+        - tailnet.Self.TailscaleIPs | default([]) | length > 0
+        - dns_name is match('^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$')
+
+- name: Register the gateway Webapp separately from the Dashboard
+  when: hermes_webapp_public_url is defined
+  block:
+    - name: Stat the existing separate Webapp OAuth registration
+      ansible.builtin.stat:
+        path: "{{ hermes_home }}/webapp/sign-in-registration.json"
+      register: hermes_webapp_oauth_before
+
+    - name: Register the Webapp callback with Nous Portal if needed
+      ansible.builtin.command:
+        # --public-url also enables the Webapp. The managed config enables it
+        # after OAuth registration and bundle preparation have both succeeded.
+        argv: ["{{ hermes_bin }}", webapp, register, --redirect-uri, "{{ hermes_webapp_public_url }}/auth/callback"]
+      become_user: "{{ hermes_user }}"
+      environment:
+        HOME: "{{ hermes_user_home }}"
+        HERMES_HOME: "{{ hermes_home }}"
+      register: hermes_webapp_oauth
+      changed_when: false
+      failed_when: false
+      no_log: true
+      timeout: 90
+
+    - name: Require a separate Nous OAuth client before publishing the gateway Webapp
+      vars:
+        oauth_output: "{{ (hermes_webapp_oauth.stdout | default('')) ~ '\n' ~ (hermes_webapp_oauth.stderr | default('')) }}"
+      ansible.builtin.assert:
+        that: hermes_webapp_oauth.rc | default(1) == 0
+        fail_msg: >-
+          Webapp OAuth registration failed (exit {{ hermes_webapp_oauth.rc | default('unavailable') }}).
+          {% if "You're not logged into Nous Portal." in oauth_output or
+                'Nous Portal rejected the access token (401)' in oauth_output %}
+          The Hermes service account has no usable Nous Portal login.
+          Run `hermes auth add nous --type oauth` on the VPS as the Hermes service account.
+          {% elif 'Could not reach Nous Portal at ' in oauth_output %}
+          The VPS could not reach Nous Portal. Check its connectivity to the configured Portal.
+          {% else %}
+          Check Nous Portal access and callback registration for the Hermes service account.
+          {% endif %}
+
+    - name: Stat the current separate Webapp OAuth registration
+      ansible.builtin.stat:
+        path: "{{ hermes_home }}/webapp/sign-in-registration.json"
+      register: hermes_webapp_oauth_after
+      failed_when: hermes_webapp_oauth_after.stat.checksum is not defined
+
+    - name: Build the pinned gateway Webapp bundle if needed
+      ansible.builtin.command:
+        argv: ["{{ hermes_bin }}", webapp, --build-only]
+      become_user: "{{ hermes_user }}"
+      environment:
+        HOME: "{{ hermes_user_home }}"
+        HERMES_HOME: "{{ hermes_home }}"
+        PATH: "{{ hermes_user_home }}/.local/bin:{{ hermes_home }}/node/bin:/usr/local/bin:/usr/bin:/bin"
+      register: hermes_webapp_build
+      changed_when: "'Hermes Webapp renderer built:' in hermes_webapp_build.stdout"
+      timeout: 900
+
+    - name: Check whether the current gateway already requires Webapp sign-in
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ vps_gateway_webapp.port }}/"
+        status_code: 302
+        follow_redirects: none
+        use_netrc: false
+        use_proxy: false
+        timeout: 3
+      register: hermes_running_webapp
+      failed_when: false
+
+    - name: Schedule the gateway restart when the Webapp needs activation
+      ansible.builtin.debug:
+        msg: Applying the gateway Webapp listener and its separate Nous OAuth client.
+      changed_when: true
+      when: >-
+        hermes_webapp_oauth_before.stat.checksum | default('') != hermes_webapp_oauth_after.stat.checksum or
+        hermes_running_webapp.status | default(0) != 302 or
+        (hermes_running_webapp.location | default('') | urlsplit('path')) != '/login'
+      notify: restart Hermes gateway
+
 - name: Apply the managed Hermes model and voice configuration
   vars:
     hermes_rendered_config: >-
@@ -327,6 +434,12 @@
          combine(
            {'platforms': {'api_server': {'enabled': true}}}
            if (vps_deploy.features.workspace_ui | default(false) | bool) else {},
+           recursive=true
+         ) |
+         combine(
+           {'webapp': {'enabled': true, 'host': '127.0.0.1',
+                       'port': vps_gateway_webapp.port, 'public_url': hermes_webapp_public_url}}
+           if (hermes_webapp_public_url is defined) else {},
            recursive=true
          ) |
          combine(

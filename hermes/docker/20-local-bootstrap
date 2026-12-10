@@ -48,7 +48,7 @@ install -d -o hermes -g hermes -m 0700 \
 
 install -o hermes -g hermes -m 0600 \
   /opt/hermes-local/ops-observability/plugin.yaml \
-  /opt/hermes-local/ops-observability/__init__.py \
+  /opt/hermes-local/ops-observability/*.py \
   "${state_dir}/plugins/ops-observability/"
 rm -rf -- "${state_dir}/plugins/ops-observability/dashboard"
 

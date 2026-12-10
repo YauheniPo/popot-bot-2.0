@@ -512,19 +512,26 @@ class FallbackIntegrationTests(unittest.TestCase):
         self.assertIn('def run_fallback_command(', compiled)
 
     def native_route_modules(self, ns):
+        from agent.route_binding import RouteEntryClient, _capture_pre_swap_route
+        from hermes_cli import runtime_provider
+
         tree = ast.parse(self.patched('agent/route_binding.py'))
-        function = next(n for n in tree.body if getattr(n, 'name', '') == 'bind_route_entry')
+        functions = [n for n in tree.body if getattr(n, 'name', '') in {
+            'resolve_route_entry_client', 'bind_route_entry'}]
+        ns.update(RouteEntryClient=RouteEntryClient, _capture_pre_swap_route=_capture_pre_swap_route)
         ns['base_url_host_matches'] = lambda url, host: __import__('urllib.parse', fromlist=['urlsplit']).urlsplit(url).hostname == host
         for name in ('_fallback_api_mode_resolved', '_rebind_fallback_credential_pool',
                      '_reresolve_fallback_reasoning_config', '_rescope_fallback_extra_body',
                      '_update_fallback_context_compressor'):
             ns.setdefault(name, mock.Mock())
-        exec('from __future__ import annotations\n' + ast.unparse(function), ns)
+        exec('from __future__ import annotations\n' +
+             ast.unparse(ast.Module(body=functions, type_ignores=[])), ns)
         return {
             'agent.route_binding': SimpleNamespace(bind_route_entry=ns['bind_route_entry']),
             'agent.chat_completion_helpers': SimpleNamespace(**ns),
             'agent.turn_recovery_codex': SimpleNamespace(reset_codex_reasoning_replay=mock.Mock()),
             'hermes_cli.observability.shared_metrics_events': SimpleNamespace(record_fallback=mock.Mock()),
+            'hermes_cli.runtime_provider': runtime_provider,
         }
 
     def test_explicit_cron_pin_still_disables_global_fallback(self):
@@ -547,6 +554,7 @@ class FallbackIntegrationTests(unittest.TestCase):
             **self.native_route_modules(ns),
             'hermes_cli.providers': SimpleNamespace(ALIASES={}, normalize_provider=lambda value: value.lower()),
             'agent.fallback_cooldown': SimpleNamespace(_arm_rate_limit_cooldown=lambda *a, **kw: 60,
+                                                       _fallback_chain_exhausted=ns['_fallback_chain_exhausted'],
                                                        switch_deferred_by_reset=lambda *a: False),
             'hermes_cli.fallback_config': SimpleNamespace(begin_fallback_walk=policy.begin_fallback_walk,
                 allow_fallback_candidate=policy.allow_fallback_candidate, resolve_entry_api_key=lambda fb: None),
@@ -569,21 +577,24 @@ class FallbackIntegrationTests(unittest.TestCase):
               '_fallback_entry_key': lambda fb: (fb['provider'], fb['model']),
               '_should_skip_fallback_candidate': lambda *a: False,
               '_fallback_api_mode_hint': lambda *a: (True, 'chat_completions'),
-              '_fallback_reason_text': lambda reason: str(reason),
               **{name: mock.Mock() for name in ('_rebind_fallback_credential_pool',
                   '_update_fallback_context_compressor', '_reresolve_fallback_reasoning_config',
                   '_rescope_fallback_extra_body', 'rewrite_prompt_model_identity',
-                  '_buffer_fallback_notice', '_log_fallback_activated', '_reset_stale_streak')}}
+                  '_log_fallback_activated', '_reset_stale_streak')}}
         exec('from __future__ import annotations\n' + ast.unparse(fn), ns)
         client = SimpleNamespace(base_url='https://backup.example.test', api_key='backup-private')
         resolver = mock.Mock(side_effect=[(None, None), (client, 'backup-b')])
         def swap(agent, replacement, *args):
             agent.client, agent.api_key = replacement, replacement.api_key
+        announce = mock.Mock()
         modules = {
             **self.native_route_modules(ns),
             'hermes_cli.providers': SimpleNamespace(ALIASES={}, is_actual_route=lambda *a: False),
             'agent.fallback_cooldown': SimpleNamespace(_arm_rate_limit_cooldown=lambda *a, **kw: None,
+                                                      _fallback_chain_exhausted=ns['_fallback_chain_exhausted'],
                                                       switch_deferred_by_reset=lambda *a: False),
+            'agent.fallback_notice': SimpleNamespace(announce_fallback_switch=announce,
+                                                    fallback_trigger_text=lambda agent, reason: str(reason)),
             'hermes_cli.fallback_config': SimpleNamespace(begin_fallback_walk=policy.begin_fallback_walk,
                 allow_fallback_candidate=policy.allow_fallback_candidate, resolve_entry_api_key=lambda fb: None),
             'agent.auxiliary_client': SimpleNamespace(resolve_provider_client=resolver),
@@ -605,10 +616,11 @@ class FallbackIntegrationTests(unittest.TestCase):
         self.assertIs(agent.client, client)
         self.assertEqual(agent.api_key, client.api_key)
         self.assertIs(agent.messages, history)
-        self.assertEqual(agent._primary_runtime, primary)
+        self.assertEqual({key: agent._primary_runtime[key] for key in primary}, primary)
+        self.assertEqual(agent._primary_runtime["route_verdicts"]["base_url"], "https://primary.example.test")
         self.assertTrue(agent._provider_fallback_active)
         self.assertEqual(resolver.call_count, 2)
-        self.assertIn('using backup-b via nous', ns['_buffer_fallback_notice'].call_args.args[1])
+        self.assertIn('using backup-b via nous', announce.call_args.args[1])
 
     def test_stream_repetition_after_rate_limit_restarts_once_with_completed_tool_history(self):
         # Start at the cursor left by the primary's 429. Execute the pinned response
@@ -620,6 +632,7 @@ class FallbackIntegrationTests(unittest.TestCase):
         ns = dict(time=time, ResponseCheckVerdict=SimpleNamespace,
                   FailoverReason=SimpleNamespace(incomplete_response='incomplete_response'),
                   recover_from_truncation=native_truncation,
+                  end_auth_episodes=mock.Mock(),
                   stop_thinking_spinner=lambda *args: None,
                   _derive_finish_reason=lambda agent, response, messages: 'length',
                   _sync_failover_system_message=lambda agent, *args: agent.model)
@@ -634,6 +647,7 @@ class FallbackIntegrationTests(unittest.TestCase):
                                                        _join_truncated_parts=lambda parts: ''.join(p for p, _ in parts)),
             'agent.turn_truncation': SimpleNamespace(collapse_continuation_trail=ns['collapse_continuation_trail']),
             'agent.turn_recovery': SimpleNamespace(validate_response_shape=lambda *args: (False, [])),
+            'agent.turn_usage': SimpleNamespace(note_response_reasoning_tokens=mock.Mock()),
             'hermes_cli.observability.shared_metrics_harness': SimpleNamespace(record_reply_finish=mock.Mock()),
         }))
         agent = SimpleNamespace(model='first-backup', _fallback_index=1, quiet_mode=True,
@@ -688,13 +702,15 @@ class FallbackIntegrationTests(unittest.TestCase):
         self.assertFalse(retry.restart_with_rebuilt_messages)
 
     def test_chat_edit_refreshes_cached_chain_during_cooldown_without_replaying_turn(self):
+        import hermes_time
+
         tree = ast.parse(self.patched('gateway/run_config_loaders.py'))
         fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
                   and n.name == '_apply_fallback_chain_to_agent')
         fn.decorator_list = []
-        ns = {'time': time}
+        ns = {'hermes_time': hermes_time}
         exec('from __future__ import annotations\n' + ast.unparse(fn), ns)
-        agent = SimpleNamespace(_fallback_activated=True, _rate_limited_until=time.monotonic() + 600,
+        agent = SimpleNamespace(_fallback_activated=True, _rate_limited_until=hermes_time.deadline_clock() + 600,
             _fallback_chain=[{'provider': 'nous', 'model': 'old'}], _fallback_index=1,
             _unavailable_fallback_keys={'old'}, provider='nous', model='old')
         ns['_apply_fallback_chain_to_agent'](agent, copy.deepcopy(agent._fallback_chain))

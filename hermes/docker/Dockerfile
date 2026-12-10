@@ -1,9 +1,15 @@
 # Local Docker is a separate test topology, but its upstream base must still be
 # immutable. Update this multi-architecture digest deliberately after testing.
-ARG HERMES_IMAGE=nousresearch/hermes-agent@sha256:8f1e4cf86682139ce8c460c644daf9801ac0d4dbab660f1cfe0ad2bf0336e423
+ARG HERMES_IMAGE=nousresearch/hermes-agent@sha256:0e964bd756f03328d591d12e5457259fdc494f014defc800dfe36798f9d392a8
 FROM ${HERMES_IMAGE}
 
 USER root
+
+# Use the same backend patches as VPS so the observability plugin's managed
+# lifecycle hook is registered before bootstrap runs the upstream plugin doctor.
+RUN --mount=type=bind,source=hermes/runtime,target=/managed/runtime \
+    --mount=type=bind,source=hermes/ops/hermes_fallback_exclusions.py,target=/managed/ops/hermes_fallback_exclusions.py \
+    HERMES_INSTALL_DIR=/opt/hermes python3 /managed/runtime/apply-hermes-patches.py
 
 # HTTPS GitHub operations and pull-request workflows use the official GitHub
 # CLI. Authentication itself remains runtime-only through GITHUB_TOKEN in the
