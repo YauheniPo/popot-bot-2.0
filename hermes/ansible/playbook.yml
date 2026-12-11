@@ -1242,17 +1242,6 @@
 
         - name: Complete Hermes deployment and report its result
           block:
-            # Both UIs write config.yaml directly. Stop them while Ansible updates
-            # shared configuration; this does not start/stop the gateway itself.
-            - name: Pause active configuration UIs during deployment
-              ansible.builtin.systemd_service:
-                name: "{{ item }}"
-                state: stopped
-              loop: [hermes-dashboard.service, hermes-workspace.service]
-              when:
-                - vps_deploy.features.workspace_ui | default(false) | bool
-                - ansible_facts.services.get(item, {}).get('state') == 'running'
-
             - name: Install and start private SearXNG search before Hermes runtime configuration
               ansible.builtin.import_tasks: tasks/searxng.yml
               when:

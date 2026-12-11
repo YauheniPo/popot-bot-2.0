@@ -74,6 +74,27 @@ class FinalizeDigestTests(unittest.TestCase):
     def test_report_recognizes_news_heading_after_document_title(self):
         _validate_report(RAW, VALID, RAW["items"])
 
+    def test_archived_post_title_with_short_link_can_be_staged_and_published(self):
+        short_link = "https://t.co/AbCd1234"
+        title = f"AI release {short_link}"
+        item = {**RAW["items"][0], "title": title, "evidence_kind": "x_post",
+                "urls": ["https://x.com/author/status/123"]}
+        raw = {**RAW, "items": [item]}
+        draft = VALID.replace("## 1. AI release", f"## 1. {title}").replace(
+            RAW["items"][0]["urls"][0], item["urls"][0])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            staged = stage(raw, draft, root / "state")
+            report = finalize_selected(raw, staged, [0], root / "output")
+            self.assertIn(f"## 1. {title}", report.read_text())
+            self.assertEqual(staged.read_text(), draft)
+            for invalid in (draft.replace("What changed.", f"What changed. {short_link}"),
+                            draft + f"\n## Source availability\n\n{short_link}\n"):
+                with self.assertRaisesRegex(ValueError, "URL absent"):
+                    stage(raw, invalid, root / "rejected")
+            with self.assertRaisesRegex(ValueError, "title or order"):
+                stage(raw, draft.replace(short_link, "https://t.co/other"), root / "rejected")
+
     def test_staged_analysis_yields_only_three_rated_news_in_final_report(self):
         raw = {"run_id": RAW["run_id"], "items": [
             RAW["items"][0], {"title": "Other news", "urls": ["https://vendor.test/other"]}],
