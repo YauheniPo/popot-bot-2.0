@@ -1,6 +1,7 @@
 """Execute real Ansible tasks locally, replacing only VPS-facing commands."""
 from copy import deepcopy
 import grp
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import unittest
 
 import yaml
@@ -162,6 +164,52 @@ class ReconciliationPlaybookTests(unittest.TestCase):
             self.assertIn('The Hermes service account has no usable Nous Portal login.', log)
             self.assertNotIn('sensitive-fixture-output', log)
             self.assertFalse((root / 'build-attempted').exists())
+
+    def test_webapp_readiness_accepts_both_login_redirects_without_restarting(self):
+        runtime = yaml.safe_load((ANSIBLE / 'tasks/runtime.yml').read_text())
+        registration = next(task['block'] for task in runtime
+                            if task['name'] == 'Register the gateway Webapp separately from the Dashboard')
+        probe, restart = registration[-2:]
+        restart['register'] = 'webapp_restart_requested'
+        services = yaml.safe_load((ANSIBLE / 'tasks/services.yml').read_text())
+        verify = next(task for task in services if task['name'] == 'Verify the Webapp login gate before publishing it')
+        verify.update(retries=1, delay=0)
+
+        class LoginResponse(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(self.server.response_status)
+                self.send_header('Location', self.server.redirect_path)
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        unchanged_oauth = {'stat': {'checksum': 'unchanged'}}
+        with tempfile.TemporaryDirectory() as directory, ThreadingHTTPServer(('127.0.0.1', 0), LoginResponse) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                variables = {'vps_gateway_webapp': {'port': server.server_address[1]},
+                             'hermes_webapp_public_url': 'https://host.example.ts.net:19119',
+                             'hermes_webapp_oauth_before': unchanged_oauth,
+                             'hermes_webapp_oauth_after': unchanged_oauth}
+                handlers = [{'name': 'restart Hermes gateway', 'ansible.builtin.debug': {'msg': 'restart requested'}}]
+                for status, location, ready in ((302, '/login', True),
+                                               (302, '/auth/login?provider=nous&next=%2F', True),
+                                               (302, '/unrelated', False), (200, '/login', False)):
+                    with self.subTest(status=status, location=location):
+                        server.response_status, server.redirect_path = status, location
+                        tasks = [probe, restart, verify]
+                        if ready:
+                            tasks.append({'ansible.builtin.assert': {'that': ['not webapp_restart_requested.changed']}})
+                        result = run_play(Path(directory), tasks, variables, handlers)
+                        log = result.stdout + result.stderr
+                        self.assertEqual(result.returncode == 0, ready, log)
+                        if not ready:
+                            self.assertIn('FAILED!', log)
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_serve_publishes_the_webapp_with_old_routes_and_is_idempotent(self):
         services = [{'name': 'dashboard', 'protocol': 'https', 'port': 443, 'target': 'http://127.0.0.1:9119'}]

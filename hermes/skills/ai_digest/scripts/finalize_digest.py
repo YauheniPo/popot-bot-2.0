@@ -40,10 +40,11 @@ def _validate_report(raw: dict, draft: str, items: list[dict], *,
     headings = list(HEADING_PATTERN.finditer(draft))
     if len(headings) != len(items):
         raise ValueError("report item count does not match collected items")
-    _validate_citations(draft, citation_items if citation_items is not None else items)
     for index, (heading, item) in enumerate(zip(headings, items), 1):
         section_end = headings[index].start() if index < len(headings) else len(draft)
         _validate_section(heading, draft[heading.end():section_end], item, index, check_language=check_language)
+    # Exact item headings quote source titles, which can contain bare URLs.
+    _validate_citations(HEADING_PATTERN.sub("", draft), citation_items if citation_items is not None else items)
 
 
 def _validate_citations(draft: str, items: list[dict]) -> None:

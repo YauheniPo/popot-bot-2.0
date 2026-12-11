@@ -263,7 +263,7 @@
   delay: 3
   until: >-
     hermes_webapp_ready is succeeded and
-    (hermes_webapp_ready.location | default('') | urlsplit('path')) == '/login'
+    (hermes_webapp_ready.location | default('') | urlsplit('path')) in ['/login', '/auth/login']
   when: hermes_webapp_public_url is defined
 
 - name: Verify gateway startup notification is enabled

@@ -98,6 +98,16 @@ class DeployOptimizationTests(unittest.TestCase):
         self.assertIs(probe['changed_when'], False)
         self.assertIs(probe['failed_when'], False)
 
+    def test_external_skill_verification_precedes_ui_pause(self):
+        names = [task['name'] for task in yaml.safe_load(RUNTIME)]
+        pause = 'Pause active configuration UIs during deployment'
+        self.assertIn(pause, names)
+        self.assertNotIn(pause, PLAYBOOK)
+        self.assertLess(names.index('Verify the last30days digest CLI with the system Python'), names.index(pause))
+        self.assertLess(names.index('Require all Matt Pocock engineering skill sources'), names.index(pause))
+        self.assertLess(names.index(pause), names.index('Materialize encrypted API keys and tokens for Hermes'))
+        self.assertLess(names.index(pause), names.index('Inspect the existing Hermes configuration'))
+
     def test_staging_sync_does_not_restore_controller_ownership_or_restart_services(self):
         tasks = yaml.safe_load(PLAYBOOK)[0]['tasks']
         syncs = [t for t in tasks if 'ansible.posix.synchronize' in t]

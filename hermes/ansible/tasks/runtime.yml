@@ -35,19 +35,6 @@
     - plugin.yaml
   notify: restart Hermes gateway
 
-- name: Materialize encrypted API keys and tokens for Hermes
-  ansible.builtin.template:
-    src: templates/hermes.env.j2
-    dest: "{{ hermes_home }}/.env"
-    owner: "{{ hermes_user }}"
-    group: "{{ hermes_user }}"
-    mode: "0600"
-  when: hermes_manage_secret_env | bool
-  no_log: true
-  diff: false
-  register: hermes_shared_environment
-  notify: restart Hermes gateway
-
 - name: Install the managed development and VPS diagnostic CLI bundle
   ansible.builtin.apt:
     name:
@@ -153,6 +140,30 @@
   loop_control:
     label: "{{ item.item }}"
   when: vps_external_skills.matt_pocock_engineering.enabled | bool
+
+# Both UIs can write config.yaml. Leave them running while preparing
+# dependencies, then pause them before changing the shared Hermes home.
+- name: Pause active configuration UIs during deployment
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: stopped
+  loop: [hermes-dashboard.service, hermes-workspace.service]
+  when:
+    - vps_deploy.features.workspace_ui | default(false) | bool
+    - ansible_facts.services.get(item, {}).get('state') == 'running'
+
+- name: Materialize encrypted API keys and tokens for Hermes
+  ansible.builtin.template:
+    src: templates/hermes.env.j2
+    dest: "{{ hermes_home }}/.env"
+    owner: "{{ hermes_user }}"
+    group: "{{ hermes_user }}"
+    mode: "0600"
+  when: hermes_manage_secret_env | bool
+  no_log: true
+  diff: false
+  register: hermes_shared_environment
+  notify: restart Hermes gateway
 
 - name: Inspect the existing Hermes configuration
   ansible.builtin.stat:
@@ -395,7 +406,7 @@
       when: >-
         hermes_webapp_oauth_before.stat.checksum | default('') != hermes_webapp_oauth_after.stat.checksum or
         hermes_running_webapp.status | default(0) != 302 or
-        (hermes_running_webapp.location | default('') | urlsplit('path')) != '/login'
+        (hermes_running_webapp.location | default('') | urlsplit('path')) not in ['/login', '/auth/login']
       notify: restart Hermes gateway
 
 - name: Apply the managed Hermes model and voice configuration
