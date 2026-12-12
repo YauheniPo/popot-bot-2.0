@@ -398,13 +398,15 @@ class VerifyUpdateStateTests(unittest.TestCase):
         verify_update_state.compare_snapshots(before, after)
 
         unrelated.unlink()
+        missing_skill = verify_update_state.create_snapshot(self.home)
         with self.assertRaisesRegex(verify_update_state.VerificationError, "skills/custom-review/"):
-            verify_update_state.compare_snapshots(before, verify_update_state.create_snapshot(self.home))
+            verify_update_state.compare_snapshots(before, missing_skill)
         unrelated.write_text("user file")
         for receipt in list(receipt_dir.iterdir())[:2]:
             receipt.unlink()
+        rotated_receipts = verify_update_state.create_snapshot(self.home)
         with self.assertRaisesRegex(verify_update_state.VerificationError, old_receipt.name):
-            verify_update_state.compare_snapshots(before, verify_update_state.create_snapshot(self.home))
+            verify_update_state.compare_snapshots(before, rotated_receipts)
 
     def test_post_update_bundled_skill_rename_is_not_a_loss(self) -> None:
         # Hermes's own skill-sync renames/recategorizes bundled skills on

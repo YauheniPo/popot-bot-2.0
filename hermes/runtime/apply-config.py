@@ -700,18 +700,24 @@ def _render_tailscale_serve_endpoint(service: Any) -> str:
     return f"{protocol} {port} {target}"
 
 
-def web_and_serve_assets(settings: dict[str, Any], *, webapp_registered: bool = False) -> tuple[str, list[str]]:
-    """Validate managed web settings and return (searxng_url, endpoints).
-
-    Endpoints are rendered as "protocol port target" strings so the Tailscale
-    bootstrap and the playbook share the same source of truth in vps-defaults.yml.
-    """
+def _searxng_url(settings: dict[str, Any]) -> str:
+    """Return the validated SearXNG URL; an empty value keeps the search backend off."""
     web_settings = settings.get("vps_web", {})
     if not isinstance(web_settings, dict):
         raise ValueError("vps_web must be a mapping")
     searxng_url = web_settings.get("searxng_url", "")
     if not isinstance(searxng_url, str) or "\n" in searxng_url or "\r" in searxng_url:
         raise ValueError("vps_web.searxng_url must be a single-line string")
+    return searxng_url
+
+
+def web_and_serve_assets(settings: dict[str, Any], *, webapp_registered: bool = False) -> tuple[str, list[str]]:
+    """Validate managed web settings and return (searxng_url, endpoints).
+
+    Endpoints are rendered as "protocol port target" strings so the Tailscale
+    bootstrap and the playbook share the same source of truth in vps-defaults.yml.
+    """
+    searxng_url = _searxng_url(settings)
 
     deploy_settings = settings.get("vps_deploy", {})
     features = deploy_settings.get("features", {}) if isinstance(deploy_settings, dict) else {}
