@@ -253,6 +253,14 @@ jobs:
               ;;
             draft_pr)
               if [[ -z "${pr_number}" ]]; then
+                # The PR API takes branch names. Compare the fetched tips with
+                # the resolved inputs before sending a write request.
+                if [[ "${TARGET_REF}" == HEAD || "${BASE_REF}" == HEAD ||
+                      "$(git -C target show-ref --verify --hash "refs/remotes/origin/${TARGET_REF}")" != "${head_sha}" ||
+                      "$(git -C target show-ref --verify --hash "refs/remotes/origin/${BASE_REF}")" != "${requested_base_sha}" ]]; then
+                  echo "::error::Creating a draft PR requires target_ref and base_ref to be branch names matching the selected commits."
+                  exit 1
+                fi
                 if [[ "${TARGET_REF}" == "${BASE_REF}" ]]; then
                   echo "::error::A draft pull request requires different target and base branches."
                   exit 1

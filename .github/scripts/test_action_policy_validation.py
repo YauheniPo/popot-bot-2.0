@@ -13,7 +13,7 @@ import yaml
 
 
 class ActionPolicyValidationTests(unittest.TestCase):
-    def run_validation(self, value, *, include_action=False):
+    def run_validation(self, value, *, action=None):
         workflow = Path(__file__).parents[1] / "workflows/ai-review-action-policy.yml"
         data = yaml.safe_load(workflow.read_text(encoding="utf-8"))
         step = data["jobs"]["verify-claude-action-allowlist"]["steps"][0]
@@ -28,9 +28,9 @@ class ActionPolicyValidationTests(unittest.TestCase):
                 contextlib.redirect_stdout(output):
             tree = {"tree": []}
             responses = [tree]
-            if include_action:
+            if action is not None:
                 tree = {"tree": [{"type": "blob", "path": ".github/workflows/check.yml", "sha": "blob-sha"}]}
-                content = "name: check\njobs:\n  test:\n    steps:\n      - uses: example/action@revision\n"
+                content = f"name: check\njobs:\n  test:\n    steps:\n      - uses: {action}\n"
                 responses = [tree, {"content": base64.b64encode(content.encode()).decode(), "encoding": "base64"}]
             request.side_effect = [self.api_response(item) for item in responses]
             try:
@@ -81,12 +81,25 @@ class ActionPolicyValidationTests(unittest.TestCase):
                 request.assert_called_once()
 
     def test_invalid_allowlist_continues_and_fails_closed_for_external_actions(self):
-        code, output, request = self.run_validation("{}", include_action=True)
+        code, output, request = self.run_validation("{}", action="example/action@revision")
         self.assertEqual(code, 1)
         self.assertEqual(request.call_count, 2)
         self.assertIn("using empty allow-list", output)
         self.assertIn("Blocked CI Action revision", output)
         self.assertIn("example/action@revision", output)
+
+    def test_external_references_are_checked_without_yaml_quotes(self):
+        for ref in ("example/action@revision", "example/repo/.github/workflows/check.yml@main"):
+            for quote in ("'", '"'):
+                with self.subTest(ref=ref, quote=quote):
+                    action = f"{quote}{ref}{quote} # pinned"
+                    code, output, _ = self.run_validation("[]", action=action)
+                    self.assertEqual(code, 1)
+                    self.assertIn(f"- `{ref}`", output)
+                    self.assertEqual(self.run_validation(json.dumps([ref]), action=action)[0], 0)
+
+    def test_local_action_is_outside_external_policy(self):
+        self.assertEqual(self.run_validation("[]", action="'./.github/actions/local'")[0], 0)
 
 
 if __name__ == "__main__":

@@ -75,7 +75,7 @@ jobs:
                   blob = api(f"/repos/{repository}/git/blobs/{sha}")
                   text = base64.b64decode(blob["content"]).decode("utf-8")
                   refs.update(re.findall(
-                      r"^\s*-?\s*uses:\s*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[^\s#]+)", text, flags=re.MULTILINE,
+                      r"""^[ \t]*-?[ \t]*uses:[ \t]*["']?((?!\./)[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[^\s#'"]+)""", text, flags=re.MULTILINE,
                   ))
               return refs
 

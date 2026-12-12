@@ -77,8 +77,13 @@ class ActionsAllowlistSyncTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([method for method, _, _ in calls if method != "GET"], ["PATCH"])
 
+    def test_quoted_revisions_are_synced_once_without_quotes(self):
+        code, calls, _ = self.run_sync([f"'{self.new}'", f'"{self.new}"', "./.github/actions/local"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(calls[-1][2]["value"]), [self.old, self.new])
+
     def test_unapproved_source_or_unpinned_revision_stops_before_writes(self):
-        for ref in ("other/action@" + "3" * 40, "example/action@v2", "example/action@main"):
+        for ref in ("other/action@" + "3" * 40, "example/action@v2", "example/action@main", "'example/action@v2'"):
             with self.subTest(ref=ref):
                 code, calls, _ = self.run_sync([self.new, ref])
                 self.assertEqual(code, 1)
