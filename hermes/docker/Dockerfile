@@ -1,6 +1,6 @@
 # Local Docker is a separate test topology, but its upstream base must still be
 # immutable. Update this multi-architecture digest deliberately after testing.
-ARG HERMES_IMAGE=nousresearch/hermes-agent@sha256:0e964bd756f03328d591d12e5457259fdc494f014defc800dfe36798f9d392a8
+ARG HERMES_IMAGE=nousresearch/hermes-agent@sha256:08cb9e4a747055943ab6e7d9c3940c1a622cd032e7bf2f0c63cf9afcb080158a
 FROM ${HERMES_IMAGE}
 
 USER root

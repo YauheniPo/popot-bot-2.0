@@ -141,11 +141,12 @@ class CompressionRecoveryUpstreamTests(unittest.TestCase):
                 runner._evict_cached_agent.assert_not_called()
                 runner._clear_conversation_scope.assert_not_called()
                 runner._sync_telegram_topic_binding.assert_not_called()
+        event = object()
         response, entry = asyncio.run(handle(runner, {'compression_exhausted': True},
-                                             'response', old, 'key', source))
+                                             'response', old, 'key', source, event))
         self.assertIs(entry, new)
         self.assertIn('auto-reset', response)
-        runner._hmwa_rotate_exhausted_session.assert_awaited_once_with(old, 'key', source)
+        runner._hmwa_rotate_exhausted_session.assert_awaited_once_with(old, 'key', source, event)
         runner._hmwa_replay_exhausted_request.assert_called_once()
 
     def test_all_touched_upstream_files_parse(self):

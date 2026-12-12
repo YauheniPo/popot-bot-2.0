@@ -263,6 +263,25 @@ class OllamaReviewTest(unittest.TestCase):
                 self.assertEqual(approved_probe['env'][setting], automatic['env'][setting])
                 self.assertEqual(manual_inputs[parameter]['default'], defaults[setting])
 
+    def test_three_distinct_free_reviewers_and_matching_azure_defaults(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = yaml.safe_load((root / '.github/workflows/pr-ai-review.yml').read_text())
+        observable = workflow['jobs']['observable-claude-review']['env']
+        primary_models, fallback_models = set(), set()
+        for env, prefix in ((workflow['env'], 'DIRECT'), (workflow['env'], 'CLAUDE'), (observable, 'CLAUDE')):
+            self.assertEqual(env[f'{prefix}_REVIEW_PROVIDER'].split("'")[1], 'openrouter')
+            self.assertEqual(env[f'{prefix}_REVIEW_FALLBACK_PROVIDER'].split("'")[1], 'nous')
+            primary_models.add(env[f'{prefix}_REVIEW_MODEL'].split("'")[1])
+            fallback_models.add(env[f'{prefix}_REVIEW_FALLBACK_MODEL'].split("'")[1])
+        self.assertEqual(len(primary_models), 3)
+        self.assertEqual(len(fallback_models), 1)
+        for model in primary_models | fallback_models:
+            self.assertTrue(model.endswith(':free'), model)
+        azure = yaml.safe_load((root / 'azure-ci/azure-ai-code-review.yml').read_text())
+        parameters = {param['name']: param['default'] for param in azure['parameters']}
+        for field in ('provider', 'model'):
+            self.assertEqual(parameters[field], workflow['env'][f'DIRECT_REVIEW_{field.upper()}'].split("'")[1])
+
     def test_manual_review_passes_configured_fallback_model_and_provider(self):
         root = Path(__file__).resolve().parents[2]
         manual = yaml.safe_load((root / ".github/workflows/manual-ai-review.yml").read_text())

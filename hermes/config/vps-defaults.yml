@@ -16,11 +16,11 @@ vps_deploy:
     # Upstream branch passed to the installer; commit remains the exact pin.
     branch: main
     # Expected native runtime version verified after installation.
-    version: "1.0.0"
+    version: "1.0.2"
     # Human-readable upstream release label shown in deployment logs.
-    release: v1.0.0
+    release: v1.0.2
     # Exact source revision; Ansible updates Hermes only when this differs.
-    commit: 2e0157dd930767521e3f9ed1a7f61a7b59a0576d
+    commit: 750c82d8c6ea29fe0d431cd71d4baef86692eb64
     # Expected checksum of install.sh downloaded from that exact commit.
     installer_sha256: 834210f073bf44b46d7831cb909287a5582de9dcad322c76e8fd7a70339faa39
   # Local directory for this repository's managed deployment files. It is not

@@ -4,7 +4,7 @@
 перед VPS-релизом. Он запускает Hermes, repository plugins, Dashboard и GitHub
 CLI в изолированном container. Telegram gateway запускается автоматически,
 только если заданы обе Telegram-переменные.
-Образ закреплён на Hermes 1.0.0. При сборке применяются те же патчи Python,
+Образ закреплён на Hermes 1.0.2. При сборке применяются те же патчи Python,
 что и на VPS. Docker использует штатный собранный frontend Dashboard из образа.
 
 Образы Prometheus, Grafana и node-exporter закреплены в

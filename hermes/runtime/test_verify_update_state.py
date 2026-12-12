@@ -559,6 +559,29 @@ class VerifyUpdateStateTests(unittest.TestCase):
             self.assertNotIn(relative, files)
         self.assertFalse(any(relative.startswith(stage.name) for relative in files))
 
+    def test_profile_exclusions_follow_installed_backup_walker(self) -> None:
+        cli = self.home / "hermes-agent/hermes_cli"
+        cli.mkdir(parents=True)
+        (cli / "backup_staging.py").touch()
+        walker = cli / "backup.py"
+        walker.write_text("return profile_root_entry(parts)\n")
+        excluded = {"proxy_token", "profiles/a/PROXY_TOKEN", "profiles/b/.proxy_token.123.tmp",
+                    "profiles/.new.staging-123/config.yaml", ".proxy_token.123.tmp"}
+        kept = {"skills/a/proxy_token", "profiles/a/skills/proxy_token", "profiles/proxy_token/config.yaml",
+                "profiles/new.staging-123/config.yaml", "profiles/a/.other.tmp", ".proxy_token.123"}
+        for name in excluded | kept:
+            path = self.home / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        before = verify_update_state.create_snapshot(self.home)
+        self.assertTrue((excluded | kept).issubset(before["files"]))
+
+        walker.write_text("return is_proxy_token_path(parts) or is_profile_staging(parts)\n")
+        current = verify_update_state.create_snapshot(self.home)
+        self.assertEqual(set(before["files"]) - set(current["files"]), excluded)
+        after = verify_update_state.create_snapshot(self.home, previous_snapshot=before)
+        self.assertEqual(after["files"], before["files"])
+
     def test_previous_inventory_paths_must_stay_inside_home(self) -> None:
         for escape in ("../outside.txt", "/etc/passwd"):
             with self.subTest(path=escape):

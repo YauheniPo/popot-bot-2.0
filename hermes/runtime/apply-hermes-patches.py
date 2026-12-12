@@ -2391,11 +2391,11 @@ _PATCHES.append((
 
 _PATCHES.append((
     _CRON_SCHEDULER_PATH, _PREFIX + " guarded report execution",
-    '    if not job.get("no_agent") and owner_execution is None:\n',
+    '    if job_executes_in_gateway(job) and owner_execution is None:\n',
     '''    # Local Hermes: guarded report execution
     # The guard owns a local artifact lock and bounded repair callback. Keep it
     # with the firing worker through validation, confirmed delivery and commit.
-    if not job.get('no_agent') and owner_execution is None and competitor_guard is None:
+    if job_executes_in_gateway(job) and owner_execution is None and competitor_guard is None:
 ''',
 ))
 

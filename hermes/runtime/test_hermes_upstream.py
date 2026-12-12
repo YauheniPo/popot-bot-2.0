@@ -203,9 +203,11 @@ with tempfile.TemporaryDirectory() as directory:
                         self.assertIn('all agent cron jobs', reply)
 
     def test_cli_cron_sync_requires_a_successful_permanent_choice(self):
+        from hermes_cli.runtime_provider_missing_key import switch_probe_key
+
         tree = ast.parse(self.patched_source('hermes_cli/cli_model_switch_mixin.py'))
         method = next(node for node in tree.body if getattr(node, 'name', '') == '_commit_model_switch')
-        ns = {'_print_switch_summary': mock.Mock(), 't': lambda value: value}
+        ns = {'_print_switch_summary': mock.Mock(), 't': lambda value: value, 'switch_probe_key': switch_probe_key}
         exec('from __future__ import annotations\n' + ast.unparse(ast.Module(body=[method], type_ignores=[])), ns)
         for once, swapped, saved in ((False, True, True), (True, True, True),
                                      (False, False, True), (False, True, False)):
@@ -367,6 +369,8 @@ with tempfile.TemporaryDirectory() as directory:
         # Execute the pinned source's real walker and its constants without
         # importing the unrelated CLI/provider dependency graph.
         from hermes_cli.backup_staging import prune_backup_staging, reclaim_backup_staging, staged_backup_file
+        from hermes_cli.home_data_layout import is_proxy_token_path
+        from hermes_cli.profiles_initialization import is_profile_staging
 
         names = {"_QUICK_SNAPSHOTS_DIR", "_EXCLUDED_DIRS", "_EXCLUDED_ROOT_DIRS",
                  "_EXCLUDED_BACKUP_ROOT_DIRS", "_KEPT_CACHE_SUBDIRS", "_in_excluded_root_dir",
@@ -377,6 +381,7 @@ with tempfile.TemporaryDirectory() as directory:
                  "HOST_MANAGED_ROOT_DIRS", "BRIDGE_LOG_PARTS", "PROVIDER_PLUGIN_SNAPSHOT_PARTS",
                  "_PRE_UPDATE_BACKUPS_DIR"}
         namespace = {"Path": Path, "os": os, "stat": stat, "suppress": contextlib.suppress,
+                     "is_proxy_token_path": is_proxy_token_path, "is_profile_staging": is_profile_staging,
                      "prune_backup_staging": prune_backup_staging, "reclaim_backup_staging": reclaim_backup_staging}
         for source in ("agent/provider_media.py", "hermes_constants.py", "persistence/sqlite/_state/dbfile.py",
                        "hermes_cli/home_data_layout.py", "hermes_cli/backup.py"):
@@ -404,6 +409,7 @@ with tempfile.TemporaryDirectory() as directory:
                                  "bws_cache.json", "bws_cache.enc.json", "op_cache.json", "photon-sidecar.json", "browser-profile/Login Data", "browser-profiles/default/Cookies",
                                  "browser_profiles/default/Cookies", "skills/.archive/custom/SKILL.md",
                                  "portal-recovery/restore.json", "runtime/provider-plugins/stamp",
+                                 "proxy_token", ".proxy_token.abc.tmp", "profiles/.new.staging-123/config.yaml",
                                  "platforms/whatsapp/bridge.log", "whatsapp/bridge.log.1"):
                     path = home / (prefix + relative)
                     path.parent.mkdir(parents=True, exist_ok=True)
@@ -415,6 +421,7 @@ with tempfile.TemporaryDirectory() as directory:
             old_snapshot = verifier.create_snapshot(home)
             self.assertIn("runtime/provider-plugins/stamp", old_snapshot["files"])
             staging_source.touch()
+            (staging_source.parent / 'backup.py').write_text(self.patched_source('hermes_cli/backup.py'))
             archive_path = home.parent / "backup.zip"
             fake_stage = home / (".hermes-backup-stage-" + "0" * 32)
             fake_stage.mkdir()
@@ -903,7 +910,6 @@ with tempfile.TemporaryDirectory() as directory:
         from hermes.runtime.test_ai_digest_run import digest
         modules = mock.patch.dict(sys.modules, {"cron.competitor_digest": fixture.module,
                                   "cron.ai_digest_run": digest,
-                                  "cron.scheduler_authority": SimpleNamespace(CronExecutionUnknown=type('Unknown', (Exception,), {})),
                                   "cron.unreachable_retry": SimpleNamespace(is_retry_run=lambda job: False),
                                   "cron.scheduler_bookkeeping": SimpleNamespace(
                                       fail_empty_response=mock.Mock(), finish_completed_run=ns['_finish_completed_run'],
@@ -1030,8 +1036,7 @@ with tempfile.TemporaryDirectory() as directory:
         job = {'id': 'ordinary-job'}
         with mock.patch.dict(sys.modules, {
             'gateway.session_cron': SimpleNamespace(current_execution=lambda: None),
-            'cron.scheduler_authority': SimpleNamespace(run_canonical_job=admitted),
-        }):
+        }), mock.patch('cron.scheduler_authority.run_canonical_job', admitted):
             self.assertEqual(ns['run_job'](job, extra_prompt='prompt', execution_id='exec'), admitted.return_value)
         admitted.assert_called_once_with(job, extra_prompt='prompt', cancel_event=None, execution_id='exec')
 
