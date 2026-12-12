@@ -1516,6 +1516,17 @@ class OllamaReviewTest(unittest.TestCase):
 
 
 class NousReviewTest(unittest.TestCase):
+    def test_free_nous_chat_probe_and_completion_send_anonymous_user_tag(self):
+        body = {"model": "vendor/model:free"}
+        request = ai_review_preflight._probe_request("fixture", "json", "nous", body["model"])
+        for payload in (json.loads(request.data), ai_review_preflight.completion_payload(body, "nous")):
+            self.assertEqual(payload.get("tags"), ["user=ci-review"])
+        self.assertNotIn("tags", body)
+        for provider in ("openrouter", "ollama-cloud", "nvidia"):
+            request = ai_review_preflight._probe_request("fixture", "json", provider, body["model"])
+            self.assertNotIn("tags", json.loads(request.data))
+            self.assertNotIn("tags", ai_review_preflight.completion_payload(body, provider))
+
     def test_claude_smoke_prompt_supplies_an_unambiguous_valid_example(self):
         request = ai_review_preflight._probe_request('fixture-key', 'claude', 'nous', 'fixture/model')
         prompt = json.loads(request.data)['messages'][0]['content']
