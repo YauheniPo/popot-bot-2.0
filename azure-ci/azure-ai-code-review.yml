@@ -63,7 +63,7 @@ parameters:
   - name: model
     displayName: Direct reviewer model
     type: string
-    default: nvidia/nemotron-3.5-super-vl:free
+    default: meta/muse-ember-1.1:free
 
   - name: provider
     displayName: Direct reviewer provider

@@ -256,17 +256,17 @@ a model-specific failure but share the same account-wide free quota.
 
 | Reviewer | OpenRouter primary | Fallback provider | Fallback model |
 | --- | --- | --- | --- |
-| Direct API | `nvidia/nemotron-3.5-super-vl:free` | Nous | `upstage/solar-mini-4-5:free` |
-| Claude Code | `recursive/flint-v1.1:free` | OpenRouter | `google/gemma-4-26b-a4b-it:free` |
-| Observable | `nvidia/nemotron-3-ultra-550b-a55b:free` | OpenRouter | `meta/muse-ember-1.1:free` |
+| Direct API | `meta/muse-ember-1.1:free` | Nous | `upstage/solar-mini-4-5:free` |
+| Claude Code | `nvidia/nemotron-3.5-super-vl:free` | OpenRouter | `recursive/flint-v1.1:free` |
+| Observable | `nvidia/nemotron-3-ultra-550b-a55b:free` | OpenRouter | `google/gemma-4-31b-it:free` |
 
 GitHub Actions variables override the YAML defaults. Keep both in sync when
 changing a route.
 Check [available endpoints](https://openrouter.ai/api/v1/models) and zero input
 and output prices before changing models. For Claude Code, check that the
 endpoint advertises `supports_tool_choice.function=true`. The tools probe
-forces a named function. Observable lets the model choose a tool automatically,
-so it can use an auto-only endpoint such as Muse Ember.
+forces a named function. Direct API uses Chat Completions without tools, so
+it can use Muse Ember even though its endpoints only allow automatic tool choice.
 Only a successful run confirms that a route works with the CI credentials
 and review contract.
 
@@ -415,7 +415,7 @@ are never included in these diagnostics.
 
 Manual GitHub review and the Azure launcher use the same direct reviewer and
 each launch form defines its own `provider` and `model` defaults. Both default
-to `openrouter / nvidia/nemotron-3.5-super-vl:free`. To override a launch form's
+to `openrouter / meta/muse-ember-1.1:free`. To override a launch form's
 defaults for a run, set both inputs in that form.
 The direct reviewer uses `DIRECT_REVIEW_MODEL` for every supported provider.
 The model validated by preflight is passed to the review step automatically.
