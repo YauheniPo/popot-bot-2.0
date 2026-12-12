@@ -226,7 +226,7 @@ class OllamaReviewTest(unittest.TestCase):
         self.assertEqual(request.call_args.args[0].full_url, ai_review_preflight.NVIDIA_CHAT_COMPLETIONS_URL)
         self.assertLessEqual(sum(call.args[0] for call in sleep.call_args_list), 60)
 
-    def test_review_defaults_use_consistent_routes_with_independent_providers(self):
+    def test_direct_review_defaults_match_across_workflows(self):
         root = Path(__file__).resolve().parents[2]
         automatic = yaml.load((root / '.github/workflows/pr-ai-review.yml').read_text(), Loader=yaml.BaseLoader)
         manual = yaml.load((root / '.github/workflows/manual-ai-review.yml').read_text(), Loader=yaml.BaseLoader)
@@ -237,22 +237,6 @@ class OllamaReviewTest(unittest.TestCase):
         for field in ('provider', 'model'):
             self.assertEqual(direct_action['inputs'][f'fallback_{field}']['default'],
                              defaults[f'DIRECT_REVIEW_FALLBACK_{field.upper()}'])
-        for engine in ('DIRECT', 'CLAUDE'):
-            with self.subTest(engine=engine):
-                primary_provider = defaults[engine + '_REVIEW_PROVIDER']
-                fallback_provider = defaults[engine + '_REVIEW_FALLBACK_PROVIDER']
-                providers = set(ai_review_preflight.MESSAGES_BASE_URLS)
-                if engine == 'DIRECT':
-                    providers.add('nvidia')
-                self.assertIn(primary_provider, providers)
-                self.assertIn(fallback_provider, providers)
-                self.assertNotEqual(primary_provider, fallback_provider)
-                primary = defaults[engine + '_REVIEW_MODEL']
-                fallback = defaults[engine + '_REVIEW_FALLBACK_MODEL']
-                for provider, model in ((primary_provider, primary), (fallback_provider, fallback)):
-                    if provider in ('openrouter', 'nous'):
-                        self.assertTrue(model.endswith(':free'))
-                self.assertNotEqual(primary, fallback)
         approved_probe = next(step for step in approved['jobs']['review']['steps']
                               if step.get('id') == 'models')
         for setting in ('DIRECT_REVIEW_FALLBACK_MODEL', 'DIRECT_REVIEW_FALLBACK_PROVIDER'):
@@ -267,16 +251,16 @@ class OllamaReviewTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         workflow = yaml.safe_load((root / '.github/workflows/pr-ai-review.yml').read_text())
         observable = workflow['jobs']['observable-claude-review']['env']
-        primary_models, fallback_models = set(), set()
+        models = set()
         for env, prefix in ((workflow['env'], 'DIRECT'), (workflow['env'], 'CLAUDE'), (observable, 'CLAUDE')):
             self.assertEqual(env[f'{prefix}_REVIEW_PROVIDER'].split("'")[1], 'openrouter')
-            self.assertEqual(env[f'{prefix}_REVIEW_FALLBACK_PROVIDER'].split("'")[1], 'nous')
-            primary_models.add(env[f'{prefix}_REVIEW_MODEL'].split("'")[1])
-            fallback_models.add(env[f'{prefix}_REVIEW_FALLBACK_MODEL'].split("'")[1])
-        self.assertEqual(len(primary_models), 3)
-        self.assertEqual(len(fallback_models), 1)
-        for model in primary_models | fallback_models:
-            self.assertTrue(model.endswith(':free'), model)
+            fallback = 'nous' if prefix == 'DIRECT' else 'openrouter'
+            self.assertEqual(env[f'{prefix}_REVIEW_FALLBACK_PROVIDER'].split("'")[1], fallback)
+            for field in ('MODEL', 'FALLBACK_MODEL'):
+                model = env[f'{prefix}_REVIEW_{field}'].split("'")[1]
+                self.assertTrue(model.endswith(':free'), model)
+                self.assertNotIn(model, models)
+                models.add(model)
         azure = yaml.safe_load((root / 'azure-ci/azure-ai-code-review.yml').read_text())
         parameters = {param['name']: param['default'] for param in azure['parameters']}
         for field in ('provider', 'model'):
@@ -369,7 +353,6 @@ class OllamaReviewTest(unittest.TestCase):
             self.assertNotIn('vars.CLAUDE_', env[key])
         primary = env['CLAUDE_REVIEW_PROVIDER'].split("'")[1]
         fallback = env['CLAUDE_REVIEW_FALLBACK_PROVIDER'].split("'")[1]
-        self.assertNotEqual(primary, fallback)
         primary_model = env['CLAUDE_REVIEW_MODEL'].split("'")[1]
         fallback_model = env['CLAUDE_REVIEW_FALLBACK_MODEL'].split("'")[1]
         self.assertNotEqual((primary, primary_model), (fallback, fallback_model))
@@ -606,6 +589,36 @@ class OllamaReviewTest(unittest.TestCase):
                     ai_review_preflight.probe("test-key", "json", "openrouter", "model:free")
                     self.assertEqual(sum(c.args[0] for c in sleep.call_args_list), delay)
                 self.assertEqual(request.call_count, calls)
+
+    def test_claude_default_fallback_can_recover_after_two_unknown_429s(self):
+        root = Path(__file__).resolve().parents[2]
+        env = yaml.safe_load((root / '.github/workflows/pr-ai-review.yml').read_text())['env']
+        primary, fallback, provider, backup_provider = (
+            env['CLAUDE_REVIEW_' + field].split("'")[1]
+            for field in ('MODEL', 'FALLBACK_MODEL', 'PROVIDER', 'FALLBACK_PROVIDER')
+        )
+
+        def respond(request, **_kwargs):
+            body = json.loads(request.data)
+            if request.full_url == ai_review_preflight.messages_url('nous'):
+                raise urllib.error.HTTPError(request.full_url, 400, 'bad request', {}, io.BytesIO(b'{}'))
+            if body['model'] == primary:
+                raise urllib.error.HTTPError(request.full_url, 429, 'limited', {}, io.BytesIO(b'{}'))
+            self.assertEqual(body['model'], fallback)
+            if body.get('tools'):
+                return self.response({'content': [{'type': 'tool_use', 'name': 'review_model_preflight',
+                                                   'input': {'status': 'ok'}}]})
+            return self.response({'content': [{'type': 'text', 'text':
+                '{"summary":"Ready","findings":[],"thread_verdicts":[]}'}]})
+
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(ai_review_preflight.urllib.request, 'urlopen', side_effect=respond) as request, \
+                mock.patch.object(ai_review_preflight.time, 'sleep') as sleep:
+            ready = ai_review_preflight.probe_models('key', 'claude', provider, primary, fallback,
+                                                      fallback_provider=backup_provider)
+        self.assertEqual(ready, (False, True))
+        self.assertEqual(request.call_count, 4)
+        sleep.assert_called_once_with(ai_review_preflight.OPENROUTER_RATE_LIMIT_RETRY_SECONDS)
 
     def test_claude_fallback_waits_for_openrouter_minute_limit_without_retry_hint(self):
         elapsed = 0
