@@ -130,24 +130,42 @@ def _is_backup_stage(path: Path) -> bool:
         return False
 
 
+def _excluded_profile_path(parts: tuple[str, ...]) -> bool:
+    # Match the native walker's staging and proxy rules only at profile roots.
+    if len(parts) >= 2 and parts[0] == "profiles" and parts[1].startswith(".") and ".staging-" in parts[1]:
+        return True
+    entry = parts[2] if len(parts) >= 3 and parts[0].casefold() == "profiles" else parts[0]
+    name = entry.casefold()
+    return name == "proxy_token" or (name.startswith(".proxy_token.") and name.endswith(".tmp"))
+
+
 def _inventory_directory(root: Path) -> list[Path]:
     """Walk HERMES_HOME and return every archivable file, fail-closed on escapes."""
     files: list[Path] = []
     pm_runtime = (root / "hermes-agent/pm/environments.py").is_file()
     # Pre-update inventory follows the installed backup walker, even if the
     # deployment bundle already targets a newer version.
-    current_backup = (root / "hermes-agent/hermes_cli/backup_staging.py").is_file()
+    cli = root / "hermes-agent/hermes_cli"
+    current_backup = (cli / "backup_staging.py").is_file()
+    # 1.0.0 already has backup_staging.py but still archives these paths.
+    walker = cli / "backup.py"
+    source = walker.read_bytes() if current_backup and not walker.is_symlink() and walker.is_file() else b""
+    profile_exclusions = b"is_proxy_token_path(parts)" in source and b"is_profile_staging(parts)" in source
     for directory, directory_names, file_names in os.walk(root, followlinks=False):
         current = Path(directory)
+        parts = current.relative_to(root).parts
         directory_names[:] = [
             name
             for name in directory_names
             if name not in EXCLUDED_DIRECTORIES
             and not (current / name).is_symlink()
+            and not (profile_exclusions and _excluded_profile_path((*parts, name)))
             and not _excluded_runtime_path((current / name).relative_to(root), pm_runtime, current_backup)
             and not (current_backup and _is_backup_stage(current / name))
         ]
         for name in file_names:
+            if profile_exclusions and _excluded_profile_path((*parts, name)):
+                continue
             path = _archivable_file(root, current, name, pm_runtime, current_backup)
             if path is not None:
                 files.append(path)

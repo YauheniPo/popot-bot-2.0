@@ -138,17 +138,17 @@ do not add credentials the agent should never be able to use.
 
 ## AI code reviews
 
-The repository has two review engines: a direct API reviewer and a Claude Code
-reviewer. Configure their providers and models independently under GitHub
-repository **Settings → Secrets and variables → Actions → Variables**.
+Configure the three PR reviewers independently in GitHub **Settings → Secrets
+and variables → Actions → Variables**. Manual GitHub and Azure runs take their
+primary provider and model from the launch form and share the Direct API fallback.
 
-| Setting | Direct API, including manual/Azure reviews | Claude Code |
-| --- | --- | --- |
-| Provider | `DIRECT_REVIEW_PROVIDER` | `CLAUDE_REVIEW_PROVIDER` |
-| Primary model | `DIRECT_REVIEW_MODEL` | `CLAUDE_REVIEW_MODEL` |
-| Fallback provider | `DIRECT_REVIEW_FALLBACK_PROVIDER` | `CLAUDE_REVIEW_FALLBACK_PROVIDER` |
-| Fallback model | `DIRECT_REVIEW_FALLBACK_MODEL` | `CLAUDE_REVIEW_FALLBACK_MODEL` |
-| Custom API base URL | Selected by the provider adapter | `CLAUDE_REVIEW_BASE_URL` (optional) |
+| Setting | Direct API | Claude Code | Observable |
+| --- | --- | --- | --- |
+| Provider | `DIRECT_REVIEW_PROVIDER` | `CLAUDE_REVIEW_PROVIDER` | `OBSERVABLE_REVIEW_PROVIDER` |
+| Primary model | `DIRECT_REVIEW_MODEL` | `CLAUDE_REVIEW_MODEL` | `OBSERVABLE_REVIEW_MODEL` |
+| Fallback provider | `DIRECT_REVIEW_FALLBACK_PROVIDER` | `CLAUDE_REVIEW_FALLBACK_PROVIDER` | `OBSERVABLE_REVIEW_FALLBACK_PROVIDER` |
+| Fallback model | `DIRECT_REVIEW_FALLBACK_MODEL` | `CLAUDE_REVIEW_FALLBACK_MODEL` | `OBSERVABLE_REVIEW_FALLBACK_MODEL` |
+| Custom API base URL | Selected by the provider adapter | `CLAUDE_REVIEW_BASE_URL` (optional) | `OBSERVABLE_REVIEW_BASE_URL` (optional) |
 
 Use a model ID accepted by the selected provider. The provider selector supports
 these values and chooses the corresponding GitHub Actions **Secret**:
@@ -178,7 +178,7 @@ and save it as the GitHub Actions secret `NOUS_API_KEY`. Portal documents
 The CI integration uses that key; it does not import or refresh the VPS Hermes
 OAuth session.
 
-To select Portal for either or both engines, set the corresponding Variables
+To select Portal for Direct API or Claude Code, set the corresponding Variables
 below, replacing the model placeholders with IDs available to your Portal key:
 
 ```dotenv
@@ -248,39 +248,21 @@ identity variables or credentials are required. Each publishes its own PR
 summary and inline findings. The Observable reviewer never resolves or replies
 to other reviewers' threads, so it cannot mutate their review discussions.
 
-The GitHub workflow defaults are:
+The default PR reviewers use three different OpenRouter models and share
+a free fallback on [Nous Portal](https://inference-api.nousresearch.com/v1/models).
 
-| Reviewer | Primary | Fallback |
+| Reviewer | OpenRouter primary | Nous fallback |
 | --- | --- | --- |
-| Direct API | `ollama-cloud / deepseek-v4.1-flash` | `openrouter / nvidia/nemotron-3.5-super-vl:free` |
-| Claude Code | `ollama-cloud / deepseek-v4.1-flash:cloud` | `nous / poolside/laguna-s-2.1:free` |
-| Observable | `openrouter / cohere/north-mini-code:free` | `nous / poolside/laguna-s-2.1:free` |
+| Direct API | `nvidia/nemotron-3.5-super-vl:free` | `upstage/solar-mini-4-5:free` |
+| Claude Code | `meta/muse-ember-1.1:free` | `upstage/solar-mini-4-5:free` |
+| Observable | `nvidia/nemotron-3-ultra-550b-a55b:free` | `upstage/solar-mini-4-5:free` |
 
-Repository Actions variables override these YAML defaults; update both when
-retiring a route.
-The Direct API uses the same primary model as the managed Hermes deployment.
-It uses the Ollama Cloud API model ID `deepseek-v4.1-flash` and checks the free
-Nemotron route on OpenRouter as a fallback. When Ollama returned HTTP 429,
-Nemotron completed the review of the AI Digest change in
-[run 47326358863](https://github.com/YauheniPo/popot-bot-2.0/actions/runs/47326358863).
-Set the `DIRECT_REVIEW_*` repository Variables to match these defaults.
-Historically, a full review of PR #70 at
-`ad4a03b` validated both chunks and all 14 eligible files in 112.9 provider seconds
-in [run 37979872334](https://github.com/YauheniPo/popot-bot-2.0/actions/runs/37979872334).
-Its Nous fallback completed a full review in
-[run 37927539259](https://github.com/YauheniPo/popot-bot-2.0/actions/runs/37927539259).
-Claude Code now uses `deepseek-v4.1-flash:cloud` through Ollama Cloud; CI passed
-tool and JSON preflight and published a complete review in
-[run 38275628147, attempt 4](https://github.com/YauheniPo/popot-bot-2.0/actions/runs/38275628147/attempts/4).
-Ollama lists this model at $0.30 per million input tokens and $1.20 per million
-output tokens at peak rates ([pricing](https://ollama.com/pricing)); the fallback
-remains the free Laguna route through [Nous Portal](https://portal.nousresearch.com/models).
-Observable retains its independent North/OpenRouter route. NVIDIA's hosted Chat
-Completions endpoint does not replace an Anthropic Messages route for Claude.
-OpenRouter routes share its account-level free-model quota; switching only the
-model cannot bypass an exhausted account quota. No paid fallback is selected
-automatically. Catalog presence is not a successful inference check; the CI
-preflight and validated review result remain the operational evidence.
+GitHub Actions variables override the YAML defaults. Keep both in sync when
+changing a route. OpenRouter free models share the account quota. Nous has a
+separate quota, though multiple reviewers can end up using the same fallback.
+Check [available endpoints](https://openrouter.ai/api/v1/models) and zero input
+and output prices before changing models. Only a successful run confirms that
+a route works with the CI credentials and review contract.
 
 For same-repository PRs authored, triggered and rerun by the repository owner,
 review tooling and policy come from the immutable PR head SHA, including Direct
@@ -426,7 +408,7 @@ Provider text, credentials, source contents and arbitrary exception messages
 are never included in these diagnostics.
 
 Manual GitHub review and the Azure launcher use the same direct reviewer and
-each launch form defines its own `provider` and `model` defaults. Azure defaults
+each launch form defines its own `provider` and `model` defaults. Both default
 to `openrouter / nvidia/nemotron-3.5-super-vl:free`. To override a launch form's
 defaults for a run, set both inputs in that form.
 The direct reviewer uses `DIRECT_REVIEW_MODEL` for every supported provider.

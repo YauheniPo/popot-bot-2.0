@@ -1082,7 +1082,7 @@ Tailscale-доступа временно задайте `lock_public_ssh: false
 
 ### Управляемое обновление и автоподъём
 
-Текущий VPS pin — стабильный [Hermes 1.0.0](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.0).
+Для VPS закреплён стабильный [Hermes 1.0.2](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.2).
 Commit и SHA-256 installer берутся только из `vps_deploy.hermes_source`.
 Preflight в Ansible и `deploy-hermes.sh` допускает стабильные release tags `vMAJOR.MINOR.PATCH` и прежние
 `vYYYY.M.D`; ветки и prerelease-теги не принимаются.
@@ -1101,9 +1101,12 @@ Backup исключает восстанавливаемые PM runtime-ката
 backup учитывает политику установленной старой версии. После обновления
 проверяется также наличие ранее сохранённых файлов, даже если новый backup
 исключает их каталог.
-В 1.0.0 из новых архивов также исключаются снапшоты provider plugins, логи
+С версии 1.0.0 из новых архивов также исключаются снапшоты provider plugins, логи
 WhatsApp bridge, служебные каталоги хоста и временные файлы текущего backup.
-Верификатор определяет политику по установленному checkout.
+В 1.0.2 архиватор также пропускает `proxy_token` и его временные файлы в корне
+Hermes home и профилей, а также незавершённые профили `profiles/.<name>.staging-*`.
+Верификатор определяет правила по установленному архиватору. При переходе
+с 1.0.0 проверка архива и сохранности прежних файлов остаётся полной.
 При сверке живого состояния допускается штатный сброс маркера проверки
 обновлений плагинов и ротация PM-квитанций, если сохранились 20 более новых.
 Предустановочный архив по-прежнему проверяется по полному списку файлов.
@@ -1147,8 +1150,8 @@ upstream commit (не на установленном Hermes с личными �
 
 ```bash
 HERMES_UPSTREAM_DIR=/path/to/hermes-agent PYTHONPATH=/path/to/hermes-agent \
-  python3.11 -m unittest \
-  hermes.runtime.test_hermes_upstream -v
+  python3.14 -m unittest hermes.runtime.test_hermes_upstream \
+  hermes.runtime.test_installer_pin.PinnedUpstreamInstallerTests -v
 ```
 
 Проверка сверяет commit/version/installer checksum, применяет gateway-патчи

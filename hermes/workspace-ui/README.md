@@ -706,9 +706,9 @@ Hermes и вызова инструмента главным агентом. О�
 OpenRouter fallback. Read-only роли не являются технической изоляцией доступа:
 субагенты наследуют возможности родителя, поэтому нельзя считать их sandbox.
 
-Закреплённый [Hermes delegate tool](https://github.com/NousResearch/hermes-agent/blob/2e0157dd930767521e3f9ed1a7f61a7b59a0576d/agent/subagents/spawn.py)
+Закреплённый [Hermes delegate tool](https://github.com/NousResearch/hermes-agent/blob/750c82d8c6ea29fe0d431cd71d4baef86692eb64/agent/subagents/spawn.py)
 уже поддерживает фоновые задания и
-[сохранение состояния и доставку completion](https://github.com/NousResearch/hermes-agent/blob/2e0157dd930767521e3f9ed1a7f61a7b59a0576d/agent/subagents/background.py)
+[сохранение состояния и доставку completion](https://github.com/NousResearch/hermes-agent/blob/750c82d8c6ea29fe0d431cd71d4baef86692eb64/agent/subagents/background.py)
 в исходную сессию. Мы используем этот механизм без второго gateway и без
 поллеров. Инструкции требуют итог с доказательствами, явное сообщение об ошибке
 и максимум один осмысленный повтор; это не новая гарантия доставки после любого
