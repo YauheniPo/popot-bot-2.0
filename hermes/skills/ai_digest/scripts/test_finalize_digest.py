@@ -92,8 +92,9 @@ class FinalizeDigestTests(unittest.TestCase):
                             draft + f"\n## Source availability\n\n{short_link}\n"):
                 with self.assertRaisesRegex(ValueError, "URL absent"):
                     stage(raw, invalid, root / "rejected")
+            unknown_link = draft.replace(short_link, "https://t.co/other")
             with self.assertRaisesRegex(ValueError, "title or order"):
-                stage(raw, draft.replace(short_link, "https://t.co/other"), root / "rejected")
+                stage(raw, unknown_link, root / "rejected")
 
     def test_staged_analysis_yields_only_three_rated_news_in_final_report(self):
         raw = {"run_id": RAW["run_id"], "items": [

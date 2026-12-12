@@ -57,11 +57,12 @@ HOST_MANAGED_ROOT_DIRECTORIES = {"portal-recovery", "lost+found"}
 BRIDGE_LOG_PATHS = {(*parent, name) for parent in (("platforms", "whatsapp"), ("whatsapp",))
                     for name in ("bridge.log", "bridge.log.1")}
 BACKUP_STAGE_NAME = re.compile(r"\.hermes-backup-stage-[0-9a-f]{32}")
-BACKUP_STAGE_FILES = {"owner.lock", "archive.partial", "snapshot.db", "snapshot.db-journal",
+BACKUP_STAGE_LEASE = "owner.lock"
+BACKUP_STAGE_FILES = {BACKUP_STAGE_LEASE, "archive.partial", "snapshot.db", "snapshot.db-journal",
                       "snapshot.db-wal", "snapshot.db-shm"}
 # Hermes PM retains its 20 lexicographically newest generated receipts per home.
 PM_RECEIPT_KEEP = 20
-PM_RECEIPT_NAME = re.compile(r"pm_[0-9]{8}T[0-9]{6}Z-(?:sync|update|plugin-check)-[0-9]+-[0-9a-f]{32}\.json")
+PM_RECEIPT_NAME = re.compile(r"pm_\d{8}T\d{6}Z-(?:sync|update|plugin-check)-\d+-[0-9a-f]{32}\.json")
 
 
 class VerificationError(RuntimeError):
@@ -114,10 +115,10 @@ def _is_backup_stage(path: Path) -> bool:
         for entry in path.iterdir():
             if entry.name not in BACKUP_STAGE_FILES or entry.is_symlink() or not entry.is_file():
                 return False
-            # owner.lock is re-validated through the open descriptor below.
-            if entry.name != "owner.lock" and entry.stat().st_nlink != 1:
+            # The lease is re-validated through the open descriptor below.
+            if entry.name != BACKUP_STAGE_LEASE and entry.stat().st_nlink != 1:
                 return False
-        lease = path / "owner.lock"
+        lease = path / BACKUP_STAGE_LEASE
         with os.fdopen(
                 os.open(lease, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
             metadata = os.fstat(handle.fileno())
