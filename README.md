@@ -249,22 +249,24 @@ identity variables or credentials are required. Each publishes its own PR
 summary and inline findings. The Observable reviewer never resolves or replies
 to other reviewers' threads, so it cannot mutate their review discussions.
 
-The default PR reviewers use three different OpenRouter models and share
-a free fallback on [Nous Portal](https://inference-api.nousresearch.com/v1/models).
+The three PR reviewers use six distinct free models. Direct API can use
+[Nous Portal](https://inference-api.nousresearch.com/v1/models) on a separate
+quota. Both Messages reviewers stay on OpenRouter. Their backups can cover
+a model-specific failure but share the same account-wide free quota.
 
-| Reviewer | OpenRouter primary | Nous fallback |
-| --- | --- | --- |
-| Direct API | `nvidia/nemotron-3.5-super-vl:free` | `upstage/solar-mini-4-5:free` |
-| Claude Code | `google/gemma-4-31b-it:free` | `upstage/solar-mini-4-5:free` |
-| Observable | `nvidia/nemotron-3-ultra-550b-a55b:free` | `upstage/solar-mini-4-5:free` |
+| Reviewer | OpenRouter primary | Fallback provider | Fallback model |
+| --- | --- | --- | --- |
+| Direct API | `nvidia/nemotron-3.5-super-vl:free` | Nous | `upstage/solar-mini-4-5:free` |
+| Claude Code | `recursive/flint-v1.1:free` | OpenRouter | `google/gemma-4-26b-a4b-it:free` |
+| Observable | `nvidia/nemotron-3-ultra-550b-a55b:free` | OpenRouter | `meta/muse-ember-1.1:free` |
 
 GitHub Actions variables override the YAML defaults. Keep both in sync when
-changing a route. OpenRouter free models share the account quota. Nous has a
-separate quota, though multiple reviewers can end up using the same fallback.
+changing a route.
 Check [available endpoints](https://openrouter.ai/api/v1/models) and zero input
 and output prices before changing models. For Claude Code, check that the
 endpoint advertises `supports_tool_choice.function=true`. The tools probe
-forces a named function, which an auto-only endpoint cannot handle.
+forces a named function. Observable lets the model choose a tool automatically,
+so it can use an auto-only endpoint such as Muse Ember.
 Only a successful run confirms that a route works with the CI credentials
 and review contract.
 
