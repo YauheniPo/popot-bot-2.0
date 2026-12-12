@@ -199,11 +199,12 @@ both fallback variables together when changing its route. A fallback is used
 only after its preflight succeeds, and a truncated primary answer still fails
 when no validated fallback is available.
 
-For the standard Portal connection, direct review uses Chat Completions. Do not
-assume a Portal catalog entry also works for inference or supports Anthropic
-Messages: on 2026-10-02, the Fin free route returned HTTP 404 in CI. Sante passed
-then, but its Nous tools probe returned HTTP 404 on 2026-10-13, so that old pass
-is not current availability evidence. Claude and Observable require an
+For the standard Portal connection, direct review uses Chat Completions.
+Free Nous chat requests include the anonymous tag `user=ci-review` during
+both preflight and review. Portal rejected untagged requests with HTTP 400.
+On 2026-12-12, Solar Mini 4.5 passed the tagged Chat Completions probe but
+rejected the Messages tools probe with HTTP 400 even with the same tag.
+Claude and Observable require an
 Anthropic-compatible route; NVIDIA's direct Chat Completions endpoint does not
 supply one. Claude runs a short smoke test before starting:
 it checks tool calling and the exact review JSON contract in separate requests.
@@ -254,15 +255,18 @@ a free fallback on [Nous Portal](https://inference-api.nousresearch.com/v1/model
 | Reviewer | OpenRouter primary | Nous fallback |
 | --- | --- | --- |
 | Direct API | `nvidia/nemotron-3.5-super-vl:free` | `upstage/solar-mini-4-5:free` |
-| Claude Code | `meta/muse-ember-1.1:free` | `upstage/solar-mini-4-5:free` |
+| Claude Code | `google/gemma-4-31b-it:free` | `upstage/solar-mini-4-5:free` |
 | Observable | `nvidia/nemotron-3-ultra-550b-a55b:free` | `upstage/solar-mini-4-5:free` |
 
 GitHub Actions variables override the YAML defaults. Keep both in sync when
 changing a route. OpenRouter free models share the account quota. Nous has a
 separate quota, though multiple reviewers can end up using the same fallback.
 Check [available endpoints](https://openrouter.ai/api/v1/models) and zero input
-and output prices before changing models. Only a successful run confirms that
-a route works with the CI credentials and review contract.
+and output prices before changing models. For Claude Code, check that the
+endpoint advertises `supports_tool_choice.function=true`. The tools probe
+forces a named function, which an auto-only endpoint cannot handle.
+Only a successful run confirms that a route works with the CI credentials
+and review contract.
 
 For same-repository PRs authored, triggered and rerun by the repository owner,
 review tooling and policy come from the immutable PR head SHA, including Direct

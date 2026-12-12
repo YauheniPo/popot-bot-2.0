@@ -83,6 +83,10 @@ def completion_payload(body: dict[str, object], provider: str = "ollama-cloud") 
         if effort in ("none", "low", "medium", "high", "max"):
             payload["reasoning_effort"] = effort
     model = payload.get("model")
+    if provider == "nous" and isinstance(model, str) and model.endswith(":free"):
+        # Portal requires a user tag on free chat requests. Identify the CI
+        # client without forwarding repository, author or runner information.
+        payload["tags"] = ["user=ci-review"]
     if (provider == "nvidia" and isinstance(model, str)
             and model.startswith("nvidia/nemotron-3-")
             and isinstance(reasoning, dict) and reasoning.get("effort") == "none"):
@@ -179,6 +183,8 @@ def _probe_request(api_key: str, kind: str, provider: str, model: str) -> urllib
     }[provider]
     if kind == "json":
         body["stream"] = True
+        if provider in PLAIN_JSON_PROVIDERS:
+            body = completion_payload(body, provider)
     if kind in {"tools", "claude"}:
         # Probe the same Anthropic route used by the Claude action, including
         # an operator-provided base URL. A chat response cannot prove tool support.
