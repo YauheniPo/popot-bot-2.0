@@ -76,6 +76,23 @@ class PatchUpgradeTests(unittest.TestCase):
         self.assertEqual(self.git(self.repo, 'diff', '--cached'), '')
         self.assertIsNone(module['prepare'](self.repo))
 
+    def test_edge_tts_patch_is_retired_from_installed_checkout(self):
+        helper = Path(__file__).resolve().parents[1] / 'ops/apply-edge-tts-retry.py'
+        tts = runpy.run_path(str(helper))
+        relative = 'tools/tts_tool.py'
+        context = '\n' + '# unrelated upstream context\n' * 12 + 'voice = "default"\n'
+        target = self.repo / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(tts['SYNTHESIS_OLD'] + context)
+        self.git(self.repo, 'add', relative)
+        self.git(self.repo, 'commit', '-qm', 'upstream moves the Edge provider')
+        target.write_text(tts['SYNTHESIS_NEW'] + context)
+
+        module = self.prepare_managed()
+        writes = module['pending_writes'](self.repo, [relative.encode()], {})
+
+        self.assertEqual(writes, [(target, tts['SYNTHESIS_OLD'] + context)])
+
     def test_modified_managed_block_is_preserved(self):
         _, current = self.managed_edit()
         current = current.replace('managed value', 'operator inside patch')

@@ -111,12 +111,15 @@ def _is_backup_stage(path: Path) -> bool:
     if not BACKUP_STAGE_NAME.fullmatch(path.name):
         return False
     try:
+        for entry in path.iterdir():
+            if entry.name not in BACKUP_STAGE_FILES or entry.is_symlink() or not entry.is_file():
+                return False
+            # owner.lock is re-validated through the open descriptor below.
+            if entry.name != "owner.lock" and entry.stat().st_nlink != 1:
+                return False
         lease = path / "owner.lock"
-        if any(entry.name not in BACKUP_STAGE_FILES or entry.is_symlink()
-               or not entry.is_file() or entry.stat().st_nlink != 1 for entry in path.iterdir()):
-            return False
-        descriptor = os.open(lease, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(descriptor, "rb") as handle:
+        with os.fdopen(
+                os.open(lease, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
             metadata = os.fstat(handle.fileno())
             if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
                 return False

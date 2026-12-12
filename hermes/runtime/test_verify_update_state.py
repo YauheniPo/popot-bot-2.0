@@ -6,6 +6,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -485,6 +486,76 @@ class VerifyUpdateStateTests(unittest.TestCase):
         outside.write_text("escape", encoding="utf-8")
         with self.assertRaisesRegex(verify_update_state.VerificationError, "escapes HERMES_HOME"):
             verify_update_state._archivable_file(self.home, self.root, "outside.txt")
+
+    def _stage(self, name: str = ".hermes-backup-stage-" + "a" * 32) -> Path:
+        stage = self.home / name
+        stage.mkdir()
+        marker = f"hermes-backup-stage-v1:{stage.name}\n".encode("ascii")
+        (stage / "owner.lock").write_bytes(b"\x00" + marker)
+        return stage
+
+    def test_backup_stage_detection_requires_an_intact_lease(self) -> None:
+        self.assertTrue(verify_update_state._is_backup_stage(self._stage()))
+
+        not_a_stage = self.home / "hermes-agent" / "staging"
+        not_a_stage.mkdir()
+        self.assertFalse(verify_update_state._is_backup_stage(not_a_stage))
+
+        unexpected = self._stage(".hermes-backup-stage-" + "b" * 32)
+        (unexpected / "notes.txt").write_text("stray", encoding="utf-8")
+        self.assertFalse(verify_update_state._is_backup_stage(unexpected))
+
+        symlinked = self._stage(".hermes-backup-stage-" + "c" * 32)
+        (symlinked / "snapshot.db").symlink_to(self.home / "config.yaml")
+        self.assertFalse(verify_update_state._is_backup_stage(symlinked))
+
+        nested = self._stage(".hermes-backup-stage-" + "d" * 32)
+        (nested / "snapshot.db").mkdir()
+        self.assertFalse(verify_update_state._is_backup_stage(nested))
+
+        hardlinked = self._stage(".hermes-backup-stage-" + "e" * 32)
+        payload = self.home / "shared.db"
+        payload.write_text("shared", encoding="utf-8")
+        os.link(payload, hardlinked / "snapshot.db")
+        self.assertFalse(verify_update_state._is_backup_stage(hardlinked))
+
+        aliased_lease = self._stage(".hermes-backup-stage-" + "f" * 32)
+        os.link(aliased_lease / "owner.lock", self.home / "lease-alias")
+        self.assertFalse(verify_update_state._is_backup_stage(aliased_lease))
+
+        missing_lease = self._stage(".hermes-backup-stage-" + "1" * 32)
+        (missing_lease / "owner.lock").unlink()
+        self.assertFalse(verify_update_state._is_backup_stage(missing_lease))
+
+        wrong_marker = self._stage(".hermes-backup-stage-" + "2" * 32)
+        (wrong_marker / "owner.lock").write_bytes(b"\x00tampered\n")
+        self.assertFalse(verify_update_state._is_backup_stage(wrong_marker))
+
+    def test_current_backup_excludes_host_managed_and_bridge_transients(self) -> None:
+        staging_source = self.home / "hermes-agent" / "hermes_cli" / "backup_staging.py"
+        staging_source.parent.mkdir(parents=True)
+        staging_source.write_text("installed staging walker\n", encoding="utf-8")
+        excluded = [
+            "portal-recovery/restore.json",
+            "lost+found/orphaned-entry",
+            "platforms/whatsapp/bridge.log",
+            "whatsapp/bridge.log.1",
+            "runtime/provider-plugins/stamp",
+        ]
+        for relative in excluded:
+            path = self.home / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("host managed", encoding="utf-8")
+            with self.subTest(relative=relative):
+                self.assertTrue(verify_update_state._excluded_runtime_path(
+                    Path(relative), current_backup=True))
+                self.assertFalse(verify_update_state._excluded_runtime_path(Path(relative)))
+        stage = self._stage()
+        files = {path.relative_to(self.home).as_posix()
+                 for path in verify_update_state.discover_backup_files(self.home)}
+        for relative in excluded:
+            self.assertNotIn(relative, files)
+        self.assertFalse(any(relative.startswith(stage.name) for relative in files))
 
     def test_previous_inventory_paths_must_stay_inside_home(self) -> None:
         for escape in ("../outside.txt", "/etc/passwd"):
