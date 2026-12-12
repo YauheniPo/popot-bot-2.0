@@ -15,12 +15,12 @@ env:
   PR_REVIEWER: ${{ vars.PR_REVIEWER || '0' }}
   # Claude uses these settings; Observable overrides its routes at job level.
   DIRECT_REVIEW_PROVIDER: ${{ vars.DIRECT_REVIEW_PROVIDER || 'openrouter' }}
-  DIRECT_REVIEW_MODEL: ${{ vars.DIRECT_REVIEW_MODEL || 'nvidia/nemotron-3.5-super-vl:free' }}
+  DIRECT_REVIEW_MODEL: ${{ vars.DIRECT_REVIEW_MODEL || 'meta/muse-ember-1.1:free' }}
   DIRECT_REVIEW_FALLBACK_MODEL: ${{ vars.DIRECT_REVIEW_FALLBACK_MODEL || 'upstage/solar-mini-4-5:free' }}
   DIRECT_REVIEW_FALLBACK_PROVIDER: ${{ vars.DIRECT_REVIEW_FALLBACK_PROVIDER || 'nous' }}
   CLAUDE_REVIEW_PROVIDER: ${{ vars.CLAUDE_REVIEW_PROVIDER || 'openrouter' }}
-  CLAUDE_REVIEW_MODEL: ${{ vars.CLAUDE_REVIEW_MODEL || 'recursive/flint-v1.1:free' }}
-  CLAUDE_REVIEW_FALLBACK_MODEL: ${{ vars.CLAUDE_REVIEW_FALLBACK_MODEL || 'google/gemma-4-26b-a4b-it:free' }}
+  CLAUDE_REVIEW_MODEL: ${{ vars.CLAUDE_REVIEW_MODEL || 'nvidia/nemotron-3.5-super-vl:free' }}
+  CLAUDE_REVIEW_FALLBACK_MODEL: ${{ vars.CLAUDE_REVIEW_FALLBACK_MODEL || 'recursive/flint-v1.1:free' }}
   CLAUDE_REVIEW_FALLBACK_PROVIDER: ${{ vars.CLAUDE_REVIEW_FALLBACK_PROVIDER || 'openrouter' }}
   CLAUDE_REVIEW_BASE_URL: ${{ vars.CLAUDE_REVIEW_BASE_URL || '' }}
   # Pace direct API requests; tune for the selected provider and account.
@@ -997,7 +997,7 @@ jobs:
       CLAUDE_REVIEW_PROVIDER: ${{ vars.OBSERVABLE_REVIEW_PROVIDER || 'openrouter' }}
       CLAUDE_REVIEW_MODEL: ${{ vars.OBSERVABLE_REVIEW_MODEL || 'nvidia/nemotron-3-ultra-550b-a55b:free' }}
       CLAUDE_REVIEW_FALLBACK_PROVIDER: ${{ vars.OBSERVABLE_REVIEW_FALLBACK_PROVIDER || 'openrouter' }}
-      CLAUDE_REVIEW_FALLBACK_MODEL: ${{ vars.OBSERVABLE_REVIEW_FALLBACK_MODEL || 'meta/muse-ember-1.1:free' }}
+      CLAUDE_REVIEW_FALLBACK_MODEL: ${{ vars.OBSERVABLE_REVIEW_FALLBACK_MODEL || 'google/gemma-4-31b-it:free' }}
       # A different provider must never inherit Claude Code's custom gateway.
       CLAUDE_REVIEW_BASE_URL: ${{ vars.OBSERVABLE_REVIEW_BASE_URL || '' }}
       OBSERVABLE_REVIEW_MAX_TURNS: ${{ vars.OBSERVABLE_REVIEW_MAX_TURNS || '16' }}

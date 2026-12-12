@@ -139,6 +139,14 @@ def _excluded_profile_path(parts: tuple[str, ...]) -> bool:
     return name == "proxy_token" or (name.startswith(".proxy_token.") and name.endswith(".tmp"))
 
 
+def _walker_excludes_profile_paths(walker: Path) -> bool:
+    # 1.0.0 already has backup_staging.py but still archives these paths.
+    if walker.is_symlink() or not walker.is_file():
+        return False
+    source = walker.read_bytes()
+    return b"is_proxy_token_path(parts)" in source and b"is_profile_staging(parts)" in source
+
+
 def _inventory_directory(root: Path) -> list[Path]:
     """Walk HERMES_HOME and return every archivable file, fail-closed on escapes."""
     files: list[Path] = []
@@ -147,10 +155,7 @@ def _inventory_directory(root: Path) -> list[Path]:
     # deployment bundle already targets a newer version.
     cli = root / "hermes-agent/hermes_cli"
     current_backup = (cli / "backup_staging.py").is_file()
-    # 1.0.0 already has backup_staging.py but still archives these paths.
-    walker = cli / "backup.py"
-    source = walker.read_bytes() if current_backup and not walker.is_symlink() and walker.is_file() else b""
-    profile_exclusions = b"is_proxy_token_path(parts)" in source and b"is_profile_staging(parts)" in source
+    profile_exclusions = current_backup and _walker_excludes_profile_paths(cli / "backup.py")
     for directory, directory_names, file_names in os.walk(root, followlinks=False):
         current = Path(directory)
         parts = current.relative_to(root).parts
