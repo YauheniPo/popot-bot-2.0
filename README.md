@@ -432,6 +432,12 @@ defaults for a run, set both inputs in that form.
 The direct reviewer uses `DIRECT_REVIEW_MODEL` for every supported provider.
 The model validated by preflight is passed to the review step automatically.
 
+When `draft_pr` needs to create a PR, supply short branch names for both
+`target_ref` and `base_ref` (for example, `feature/test` and `main`). The
+workflow checks both fetched branch tips against the selected commits before
+creation. Tags and commit IDs remain valid for Check Runs and for finding
+an existing PR by its head commit.
+
 In Azure **Run pipeline**, use **Additional review instructions**
 (`additionalInstructions`) to add context or a focus for this run, for example:
 "Check that backup restore preserves existing user settings and legacy API behaviour."
@@ -741,6 +747,11 @@ used by a particular run.
 Actions → General → Allow specified actions and reusable workflows**. The PR
 policy check reads this mirror; changing the variable alone does not enable an
 Action in GitHub.
+
+Both workflows scan single-line `uses:` entries in workflow files for GitHub
+Actions and reusable workflows, including single-quoted and double-quoted
+references. Local paths (`./`) and container images (`docker://`) are outside
+this GitHub repository revision check.
 
 After workflow changes are merged into `main`, **Sync Actions allowlist** adds
 new exact 40-character commit revisions of already permitted Action sources and

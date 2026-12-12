@@ -1395,6 +1395,52 @@ class OllamaReviewTest(unittest.TestCase):
             ).strip())
             self.assertEqual(outputs["publish_target"], "check_run")
 
+    def test_draft_creation_requires_matching_remote_branches(self):
+        workflow = Path(__file__).parents[1] / "workflows/manual-ai-review.yml"
+        steps = yaml.safe_load(workflow.read_text())["jobs"]["review"]["steps"]
+        script = next(step["run"] for step in steps if step.get("id") == "context")
+        fake_gh = """
+        gh() {
+          if [[ "$*" == *" --method POST "* ]]; then
+            echo "$*" > post
+            echo 42
+          else
+            echo '[]'
+          fi
+        }
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=workspace, text=True).strip()
+
+            git("init", "-q", "-b", "feature/test", "target")
+            for name in ("main", "feature/test"):
+                git("-C", "target", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "-qm", name, "--allow-empty", "--no-gpg-sign")
+                git("-C", "target", "update-ref", f"refs/remotes/origin/{name}", "HEAD")
+            git("-C", "target", "tag", "release")
+            sha = git("-C", "target", "rev-parse", "HEAD")
+            post = workspace / "post"
+            for head, base in ((sha, "main"), ("release", "main"), ("feature/test", "release"),
+                               ("main", "feature/test"), ("feature/test", "main")):
+                with self.subTest(head=head, base=base):
+                    post.unlink(missing_ok=True)
+                    result = subprocess.run(
+                        ["bash", "-c", fake_gh + script], cwd=workspace, capture_output=True, text=True,
+                        env=dict(os.environ, TARGET_REF=head, BASE_REF=base, PUBLISH_MODE="draft_pr",
+                                 REVIEW_SCOPE="last_commit", GITHUB_REPOSITORY="owner/repo",
+                                 GITHUB_OUTPUT=str(workspace / "output")), timeout=10,
+                    )
+                    if (head, base) == ("feature/test", "main"):
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertIn("-f head=feature/test -f base=main", post.read_text())
+                    else:
+                        self.assertFalse(post.exists())
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("branch", result.stdout)
+
     def test_claude_review_has_a_bounded_turn_and_wall_clock_budget(self):
         root = Path(__file__).resolve().parents[2]
         workflow = yaml.load(
