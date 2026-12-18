@@ -34,6 +34,7 @@ import xml.etree.ElementTree as ET
 
 
 USER_AGENT = "HermesNewsDigest/1.0 (+news aggregation; no scraping credentials)"
+DEFAULT_SUMMARY_CHARS = 1200
 GITHUB_API_URL = "https://api.github.com"
 ATOM = "{http://www.w3.org/2005/Atom}"
 CONTENT = "{http://purl.org/rss/1.0/modules/content/}"
@@ -897,6 +898,7 @@ def _collect_curated_readme(source: dict, source_id: str, now: datetime, fetch,
 
 X_STATUS = re.compile(
     r"https?://(?:www\.)?(?:x|twitter)\.com/([a-z0-9_]+)/status/(\d{16,19})/?(?:[?#].*)?", re.I)
+X_HANDLE = re.compile(r"[A-Za-z0-9_]{1,15}")
 
 
 def _story_url(url):
@@ -953,6 +955,53 @@ def _fetch_x_post(account, key, published, now, fetch, max_chars, source_id, win
     item = _item(body.splitlines()[0][:160], url, published, body, source_id, now, window, max_chars)
     item.update(primary_source="@" + account, evidence_kind="x_post")
     return item
+
+
+def _x_author(post: dict) -> str:
+    user = post.get("user")
+    handle = user.get("screen_name") if isinstance(user, dict) else None
+    return handle if isinstance(handle, str) and X_HANDLE.fullmatch(handle) else ""
+
+
+def _x_reply_target(post: dict, parent_id: str, max_chars: int) -> dict:
+    parent = post.get("parent")
+    if not isinstance(parent, dict) or parent.get("id_str") != parent_id:
+        parent = {}
+    author = _x_author(parent)
+    target = post.get("in_reply_to_screen_name")
+    if isinstance(target, str) and X_HANDLE.fullmatch(target):
+        if target.lower() != author.lower():
+            parent = {}
+        author = target
+    text = parent.get("text")
+    return {"author": "@" + author if author else "",
+            "url": f"https://x.com/{author or 'i'}/status/{parent_id}",
+            "text": " ".join(text.split())[:max_chars] if author and isinstance(text, str) else ""}
+
+
+def _fetch_x_context(item: dict, fetch, max_chars: int) -> None:
+    # oEmbed verifies the selected author's text but omits the reply relationship.
+    match = X_STATUS.fullmatch(item["url"])
+    if not match:
+        return
+    endpoint = f"https://cdn.syndication.twimg.com/tweet-result?id={match[2]}&lang=en&token=true"
+    try:
+        post = _json(fetch, endpoint, 100_000)
+        if (not isinstance(post, dict) or post.get("id_str") != match[2]
+                or _x_author(post).lower() != match[1].lower()):
+            raise ValueError("unverified X embed")
+        parent_id = post.get("in_reply_to_status_id_str")
+        if parent_id is None:
+            return
+        if not isinstance(parent_id, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", parent_id) or parent_id == match[2]:
+            raise ValueError("invalid X reply target")
+    except (OSError, ValueError, http.client.HTTPException):
+        item["x_context_issue"] = "Could not verify X reply context"
+        return
+    target = _x_reply_target(post, parent_id, max_chars)
+    item["x_reply_to"] = target
+    if target["url"] not in item["urls"]:
+        item["urls"].append(target["url"])
 
 
 def _collect_searxng(source: dict, source_id: str, now: datetime, fetch, limit: int, max_bytes: int, max_chars: int, window: int, issues: list[dict], stats=None) -> list[dict]:
@@ -1116,7 +1165,7 @@ def _source(source: dict, defaults: dict, now: datetime, fetch, stats=None) -> t
     kind = source["type"]
     limit = int(source.get("max_items", defaults.get("max_items", 25)))
     max_bytes = int(defaults.get("max_response_bytes", 5_242_880))
-    max_chars = int(defaults.get("max_summary_chars", 1200))
+    max_chars = int(defaults.get("max_summary_chars", DEFAULT_SUMMARY_CHARS))
     window = int(defaults.get("window_hours", 24))
     issues = []
     collector = SOURCE_COLLECTORS.get(kind)
@@ -1300,6 +1349,8 @@ def _collect_sources(sources: list[dict], defaults: dict, now: datetime, fetch, 
 
 def _hydrate_items(selected: list[dict], defaults: dict, fetch) -> None:
     for item in selected:
+        if item.get("evidence_kind") == "x_post":
+            _fetch_x_context(item, fetch, int(defaults.get("max_summary_chars", DEFAULT_SUMMARY_CHARS)))
         _fetch_discussions(item, fetch)
         _read_article(item, defaults, fetch)
 
@@ -1437,9 +1488,11 @@ def collect(config: dict, *, now: datetime | None = None, fetch=None,  # noqa: S
                              history=history, selection=selection)
     for account_id, counters in source_stats.items():
         counters["selected"] = sum(account_id in item["source_ids"] for item in selected)
+    # Context links are citations, not additional stories selected for this issue.
+    selected_links = len({url for item in selected for url in item["urls"]})
     _hydrate_items(selected, defaults, requests)
     request_report = {"candidate_links": candidate_links,
-                      "selected_links": len({url for item in selected for url in item["urls"]}),
+                      "selected_links": selected_links,
                       "requested_urls": len(requests.urls), "by_host": dict(sorted(requests.by_host.items()))}
     request_report.update(research_stats)
     return {"schema_version": 1, "mode": mode, "generated_at": now.isoformat().replace(UTC_SUFFIX, "Z"),

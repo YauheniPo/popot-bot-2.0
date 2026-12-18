@@ -187,6 +187,104 @@ class CollectNewsTests(unittest.TestCase):
         self.assertEqual(items[0]["primary_source"], "@thsottiaux")
         self.assertIn("Codex release notes", items[0]["evidence"])
 
+    def test_selected_x_reply_keeps_its_author_and_cites_the_parent(self):
+        from feedback import _card_text
+        key = str((int(NOW.timestamp() * 1000) - 1288834974657) << 22)
+        url = f"https://x.com/Selected/status/{key}"
+        parent_id = "1720000000000000001"
+        parent_url = f"https://x.com/Engineer/status/{parent_id}"
+        config = {"version": 1, "sources": [{"id": "selected", "type": "searxng",
+                  "query": "coding", "x_account": "Selected"}]}
+
+        def fetch(address, size):
+            host = urlsplit(address).hostname
+            if host == "search.test":
+                return json.dumps({"results": [{"url": url}]}).encode()
+            if host == "publish.twitter.com":
+                return json.dumps({"author_url": "https://x.com/Selected", "html": "<p>Yes, on Linux.</p>"}).encode()
+            self.assertEqual(host, "cdn.syndication.twimg.com")
+            self.assertEqual(parse_qs(urlsplit(address).query)["id"], [key])
+            return json.dumps({"id_str": key, "user": {"screen_name": "selected"},
+                               "in_reply_to_status_id_str": parent_id, "in_reply_to_screen_name": "Engineer",
+                               "parent": {"id_str": parent_id, "user": {"screen_name": "Engineer"},
+                                          "text": "Does it work offline?"},
+                               "quoted_tweet": {"text": "Unrelated quote"}}).encode()
+
+        with patch("collect_news._public_url"), patch.dict("os.environ", AI_DIGEST_SEARCH_URL="https://search.test"):
+            result = collect(config, now=NOW, fetch=fetch)
+        item, = result["items"]
+        self.assertEqual((item["primary_source"], item["url"], item["evidence"]),
+                         ("@Selected", url, "Yes, on Linux."))
+        self.assertEqual(item["urls"], [url, parent_url])
+        self.assertEqual(result["request_report"]["selected_links"], 1)
+        self.assertEqual(result["request_report"]["by_host"]["cdn.syndication.twimg.com"]["ok"], 1)
+        for analysis in ("Автор подтвердил поддержку Linux.", ""):
+            card = _card_text(item, 1, 1, analysis)
+            for value in ("@Selected", "Yes, on Linux.", url, "@Engineer", "Does it work offline?", parent_url):
+                self.assertIn(value, card)
+            self.assertNotIn("Unrelated quote", card)
+
+    def test_x_context_skips_unrelated_urls_and_bounds_long_self_replies(self):
+        from collect_news import _hydrate_items
+        from feedback import _card_text
+        key = "1720000000000000002"
+        url = f"https://x.com/Selected/status/{key}"
+        item = {"url": url, "urls": [url], "evidence_kind": "x_post", "title": "More details",
+                "evidence": "Follow-up", "full_text_available": False}
+        parent = {"id_str": "1720000000000000001", "user": {"screen_name": "Selected"},
+                  "text": "Release notes " * 100 + "end of post"}
+        post = {"id_str": key, "user": parent["user"], "in_reply_to_status_id_str": parent["id_str"],
+                "parent": parent}
+        fetch = MagicMock(return_value=json.dumps(post).encode())
+        _hydrate_items([dict(item, url="https://example.org/status/" + key), item], {}, fetch)
+        fetch.assert_called_once()
+        card = _card_text(item, 1, 1)
+        self.assertIn("@Selected", card)
+        self.assertIn("Release notes", card)
+        self.assertIn("…", card)
+        self.assertNotIn("end of post", card)
+
+    def test_x_context_only_uses_a_matching_reply_and_parent(self):
+        from collect_news import _hydrate_items
+        from feedback import _card_text
+        key = "1720000000000000002"
+        url = f"https://x.com/Selected/status/{key}"
+        post = {"id_str": key, "user": {"screen_name": "Selected"}}
+        reply = dict(post, in_reply_to_status_id_str="1720000000000000001", in_reply_to_screen_name="Other")
+        for payload, expected in (
+            (dict(post, quoted_tweet={"text": "Unrelated"}), ""),
+            (dict(reply, id_str="1"), "Не удалось проверить"),
+            (dict(reply, user={"screen_name": "Impostor"}), "Не удалось проверить"),
+            (dict(reply, in_reply_to_status_id_str="bad/path"), "Не удалось проверить"),
+            (dict(reply, in_reply_to_status_id_str=key), "Не удалось проверить"),
+            ({}, "Не удалось проверить"),
+            (TimeoutError(), "Не удалось проверить"),
+            (reply, "Текст исходного поста недоступен"),
+            (dict(reply, parent={"id_str": "1", "text": "Unrelated"}), "Текст исходного поста недоступен"),
+            (dict(reply, parent={"id_str": reply["in_reply_to_status_id_str"],
+                                 "user": {"screen_name": "Impostor"}, "text": "Unrelated"}),
+             "Текст исходного поста недоступен"),
+        ):
+            with self.subTest(payload=payload):
+                item = {"url": url, "urls": [url], "evidence_kind": "x_post", "title": "Public reply",
+                        "evidence": "Verified text", "full_text_available": False}
+                fetch = MagicMock(side_effect=[payload if isinstance(payload, Exception) else json.dumps(payload).encode()])
+                _hydrate_items([item], {}, fetch)
+                fetch.assert_called_once()
+                card = _card_text(item, 1, 1)
+                self.assertIn("Verified text", card)
+                self.assertNotIn("Unrelated", card)
+                self.assertNotIn("Impostor", card)
+                if expected.startswith("Текст"):
+                    self.assertIn("https://x.com/Other/status/1720000000000000001", card)
+                else:
+                    self.assertEqual(item["urls"], [url])
+                    self.assertNotIn("В ответ на пост", card)
+                if expected:
+                    self.assertIn(expected, card)
+                else:
+                    self.assertNotIn("Не удалось проверить", card)
+
     def test_stale_x_search_recovers_verified_post_with_dated_account_query(self):
         from collect_news import _source
         account = "OpenAI"

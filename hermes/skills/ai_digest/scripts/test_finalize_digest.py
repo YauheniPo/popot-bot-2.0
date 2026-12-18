@@ -33,6 +33,34 @@ Impact. Use: estimate cost.
 
 
 class FinalizeDigestTests(unittest.TestCase):
+    def test_x_reply_context_survives_selection_and_requires_both_links(self):
+        url = "https://x.com/Selected/status/1720000000000000002"
+        parent = "https://x.com/Engineer/status/1720000000000000001"
+        item = {"title": "Yes", "urls": [url, parent],
+                "x_reply_to": {"author": "@Engineer", "url": parent,
+                               "text": "Is it offline?\n## 3. [link](https://unverified.test) <img>"}}
+        raw = {**RAW, "items": [*RAW["items"], item]}
+        draft = VALID + VALID[VALID.index("## 1."):].replace("1. AI release", "2. Yes").replace(
+            RAW["items"][0]["urls"][0], url)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            with self.assertRaisesRegex(ValueError, "missing source URLs"):
+                stage(raw, draft, path)
+            draft = draft.replace(url, url + " " + parent)
+            staged = stage(raw, draft, path)
+            full = finalize(raw, draft, path / "full")
+            selected = finalize_selected(raw, staged, [1], path / "rated")
+            for report in (full, selected):
+                text = report.read_text()
+                self.assertIn("В ответ на пост @Engineer в X", text)
+                self.assertIn("Is it offline?", text)
+                self.assertIn(parent, text)
+                self.assertNotIn("https://unverified.test", text)
+                self.assertNotIn("<img>", text)
+                self.assertNotIn("\n## 3.", text)
+            self.assertIn("## 1. Yes", selected.read_text())
+            self.assertNotIn("AI release", selected.read_text())
+
     def test_staging_reports_corrupt_russian_and_contextual_mistranslation(self):
         item = {**RAW["items"][0], "evidence": "soundness bugs in proof checkers"}
         raw = {**RAW, "items": [item]}
