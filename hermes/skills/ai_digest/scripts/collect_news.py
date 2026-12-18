@@ -898,7 +898,7 @@ def _collect_curated_readme(source: dict, source_id: str, now: datetime, fetch,
 
 X_STATUS = re.compile(
     r"https?://(?:www\.)?(?:x|twitter)\.com/([a-z0-9_]+)/status/(\d{16,19})/?(?:[?#].*)?", re.I)
-X_HANDLE = re.compile(r"[A-Za-z0-9_]{1,15}")
+X_HANDLE = re.compile(r"\w{1,15}", re.ASCII)
 
 
 def _story_url(url):
@@ -993,7 +993,7 @@ def _fetch_x_context(item: dict, fetch, max_chars: int) -> None:
         parent_id = post.get("in_reply_to_status_id_str")
         if parent_id is None:
             return
-        if not isinstance(parent_id, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", parent_id) or parent_id == match[2]:
+        if not isinstance(parent_id, str) or not re.fullmatch(r"[1-9]\d{0,19}", parent_id, re.ASCII) or parent_id == match[2]:
             raise ValueError("invalid X reply target")
     except (OSError, ValueError, http.client.HTTPException):
         item["x_context_issue"] = "Could not verify X reply context"

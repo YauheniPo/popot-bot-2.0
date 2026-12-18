@@ -285,6 +285,31 @@ class CollectNewsTests(unittest.TestCase):
                 else:
                     self.assertNotIn("Не удалось проверить", card)
 
+    def test_x_identifiers_require_ascii(self):
+        from collect_news import _hydrate_items, _x_author
+        key = "1720000000000000002"
+        url = f"https://x.com/Selected/status/{key}"
+        self.assertEqual(_x_author({"user": {"screen_name": "\u00dcn\u00efc\u00f6d\u00e9"}}), "")
+        parent_url = "https://x.com/i/status/1720000000000000001"
+        for fields, expected_urls, outcome in (
+            ({"in_reply_to_status_id_str": "172000000000000000\u0661"}, [url], "x_context_issue"),
+            ({"in_reply_to_status_id_str": "1720000000000000001",
+              "in_reply_to_screen_name": "\u00dcn\u00efc\u00f6d\u00e9"}, [url, parent_url], "x_reply_to"),
+        ):
+            with self.subTest(fields=fields):
+                item = {"url": url, "urls": [url], "evidence_kind": "x_post", "title": "Reply",
+                        "evidence": "Verified text", "full_text_available": False}
+                payload = {"id_str": key, "user": {"screen_name": "Selected"}, **fields}
+                fetch = MagicMock(return_value=json.dumps(payload).encode())
+                _hydrate_items([item], {}, fetch)
+                fetch.assert_called_once()
+                self.assertEqual(item["urls"], expected_urls)
+                if outcome == "x_context_issue":
+                    self.assertEqual(item.get("x_context_issue"), "Could not verify X reply context")
+                    self.assertNotIn("x_reply_to", item)
+                else:
+                    self.assertEqual(item["x_reply_to"], {"author": "", "url": parent_url, "text": ""})
+
     def test_stale_x_search_recovers_verified_post_with_dated_account_query(self):
         from collect_news import _source
         account = "OpenAI"
