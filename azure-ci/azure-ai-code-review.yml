@@ -63,7 +63,7 @@ parameters:
   - name: model
     displayName: Direct reviewer model
     type: string
-    default: meta/muse-ember-1.1:free
+    default: recursive/flint-v1.1:free
 
   - name: provider
     displayName: Direct reviewer provider
