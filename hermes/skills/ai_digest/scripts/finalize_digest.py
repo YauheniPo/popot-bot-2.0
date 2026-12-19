@@ -170,6 +170,31 @@ def _complete_source_availability(draft: str, issues: list[dict]) -> str:
     return draft
 
 
+def x_context(item: dict) -> str:
+    """Keep the conversation visible even if the generated analysis omits it."""
+    parent = item.get("x_reply_to")
+    if not parent:
+        return "Не удалось проверить контекст поста в X." if item.get("x_context_issue") else ""
+    author = " " + parent["author"] if parent["author"] else ""
+    text = " ".join(URL.sub("", parent["text"]).split())
+    if len(text) > 320:
+        text = text[:319].rstrip() + "…"
+    quote = f"«{text}»" if text else "Текст исходного поста недоступен."
+    return f"В ответ на пост{author} в X — {quote}"
+
+
+def _with_x_context(draft: str, items: list[dict]) -> str:
+    def annotate(heading):
+        context = x_context(items[int(heading[1]) - 1])
+        if not context:
+            return heading[0]
+        # Render untrusted excerpts as a single quote without active Markdown.
+        escaped = re.sub(r"([\\`*_{}\[\]<>|~])", r"\\\1", context)
+        return f"{heading[0]}\n\n> {escaped}"
+
+    return HEADING_PATTERN.sub(annotate, draft)
+
+
 def finalize(raw: dict, draft: str, output_dir: Path) -> Path:
     items = raw.get("items", [])
     _validate_report(raw, draft, items)
@@ -184,7 +209,7 @@ def finalize(raw: dict, draft: str, output_dir: Path) -> Path:
         temporary = staging / "draft.md"
         with temporary.open("x", encoding="utf-8") as stream:
             os.chmod(temporary, 0o600)
-            stream.write(draft)
+            stream.write(_with_x_context(draft, items))
             stream.flush()
             os.fsync(stream.fileno())
         os.link(temporary, target)
@@ -234,8 +259,9 @@ def finalize_selected(raw: dict, staged_path: Path, selected_indexes: list[int],
                 for order, index in enumerate(selected_indexes, 1)]
     if selected:
         content = "\n\n".join([header, *selected, footer]).strip() + "\n"
-        _validate_report({"run_id": raw["run_id"]}, content,
-                         [items[index] for index in selected_indexes], citation_items=items)
+        selected_items = [items[index] for index in selected_indexes]
+        _validate_report({"run_id": raw["run_id"]}, content, selected_items, citation_items=items)
+        content = _with_x_context(content, selected_items)
     else:
         content = "\n\n".join([header, "## No news rated 3\n\nВ этом выпуске нет новостей с оценкой 3.", footer]).strip() + "\n"
     _validate_source_availability(content, raw.get("source_issues", []))

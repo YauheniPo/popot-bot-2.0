@@ -388,6 +388,11 @@ def _card_text(item: dict, index: int, total: int, analysis: str = "") -> str:
         scope = {"abstract": "аннотации", "repository_readme": "README проекта",
                  "page_text": "страницы", "community_discussion": "обсуждения"}.get(item.get("evidence_kind"), "источника")
         description = f"По тексту {scope}: {evidence} Анализ недоступен."
+    context = finalizer.x_context(item)
+    if item.get("x_reply_to"):
+        context += "\n" + item["x_reply_to"]["url"]
+    if context:
+        description = context + "\n\n" + description
     return f"{index}/{total} · {item['title']}\n{category}\n\n{description}\n\n{item['url']}\n\nОцени релевантность: 1–3"
 
 

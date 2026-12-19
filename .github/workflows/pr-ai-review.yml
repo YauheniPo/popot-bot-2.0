@@ -15,12 +15,12 @@ env:
   PR_REVIEWER: ${{ vars.PR_REVIEWER || '0' }}
   # Claude uses these settings; Observable overrides its routes at job level.
   DIRECT_REVIEW_PROVIDER: ${{ vars.DIRECT_REVIEW_PROVIDER || 'openrouter' }}
-  DIRECT_REVIEW_MODEL: ${{ vars.DIRECT_REVIEW_MODEL || 'meta/muse-ember-1.1:free' }}
+  DIRECT_REVIEW_MODEL: ${{ vars.DIRECT_REVIEW_MODEL || 'recursive/flint-v1.1:free' }}
   DIRECT_REVIEW_FALLBACK_MODEL: ${{ vars.DIRECT_REVIEW_FALLBACK_MODEL || 'upstage/solar-mini-4-5:free' }}
   DIRECT_REVIEW_FALLBACK_PROVIDER: ${{ vars.DIRECT_REVIEW_FALLBACK_PROVIDER || 'nous' }}
   CLAUDE_REVIEW_PROVIDER: ${{ vars.CLAUDE_REVIEW_PROVIDER || 'openrouter' }}
-  CLAUDE_REVIEW_MODEL: ${{ vars.CLAUDE_REVIEW_MODEL || 'nvidia/nemotron-3.5-super-vl:free' }}
-  CLAUDE_REVIEW_FALLBACK_MODEL: ${{ vars.CLAUDE_REVIEW_FALLBACK_MODEL || 'recursive/flint-v1.1:free' }}
+  CLAUDE_REVIEW_MODEL: ${{ vars.CLAUDE_REVIEW_MODEL || 'nvidia/nemotron-3.5-lightning:free' }}
+  CLAUDE_REVIEW_FALLBACK_MODEL: ${{ vars.CLAUDE_REVIEW_FALLBACK_MODEL || 'z-ai/glm-5.3:free' }}
   CLAUDE_REVIEW_FALLBACK_PROVIDER: ${{ vars.CLAUDE_REVIEW_FALLBACK_PROVIDER || 'openrouter' }}
   CLAUDE_REVIEW_BASE_URL: ${{ vars.CLAUDE_REVIEW_BASE_URL || '' }}
   # Pace direct API requests; tune for the selected provider and account.
@@ -125,8 +125,12 @@ jobs:
     outputs:
       complete: ${{ steps.publish_claude_review.outcome == 'success' && steps.verify_claude_publication.outcome == 'success' }}
     env:
-      # Bound an individual SDK request as well as the whole action step.
-      API_TIMEOUT_MS: "90000"
+      # For streams API_TIMEOUT_MS stops at headers. Bound silent streams
+      # and SDK retries separately so the step can still save its result.
+      API_TIMEOUT_MS: &claude_request_timeout "90000"
+      CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS: *claude_request_timeout
+      CLAUDE_CODE_MAX_RETRIES: "1"
+      CLAUDE_REVIEW_FULL_TURNS: "16"
 
     steps:
       - name: Check out pull request with history for review context
@@ -350,9 +354,9 @@ jobs:
             not establish complete coverage. Use Read,
             Glob, or Grep only when additional repository context is necessary. Batch
             independent reads in the same turn. Do not call Bash, Agent/subagents,
-            GitHub/MCP tools or skills. Reserve enough turns to validate candidates
-            and return the final JSON response;
-            do not continue exploring after every changed file has been covered.
+            GitHub/MCP tools or skills. You have at most ${{ env.CLAUDE_REVIEW_FULL_TURNS }}
+            turns. Reserve the last turn for final JSON. Stop exploring once
+            every changed file has been covered and candidates are validated.
             Do not put progress narration such as "page 1 of N" or a list of
             remaining files in the final summary. The publisher reports execution
             metadata and review scope; the final summary must describe only the
@@ -380,10 +384,8 @@ jobs:
           # Keep Claude read-only and remove unavailable tools from model context,
           # rather than merely denying them after they consume a turn. Keep the
           # turn budget bounded so a slow provider cannot hold the job for hours.
-          # The direct reviewer already covers the full diff independently;
-          # Claude Code has 48 turns to corroborate it and return its JSON.
           claude_args: |
-            --max-turns 48
+            --max-turns ${{ env.CLAUDE_REVIEW_FULL_TURNS }}
             --model "${{ steps.claude_models.outputs.primary_model }}"
             --tools "Read,Glob,Grep"
             --allowedTools "Read,Glob,Grep"
@@ -545,7 +547,7 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           prompt: *claude_review_prompt
           claude_args: |
-            --max-turns 48
+            --max-turns ${{ env.CLAUDE_REVIEW_FULL_TURNS }}
             --model "${{ steps.claude_models.outputs.primary_model }}"
             --tools "Read,Glob,Grep"
             --allowedTools "Read,Glob,Grep"
@@ -618,7 +620,7 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           prompt: *claude_review_prompt
           claude_args: |
-            --max-turns 48
+            --max-turns ${{ env.CLAUDE_REVIEW_FULL_TURNS }}
             --model "${{ steps.claude_models.outputs.fallback_model }}"
             --tools "Read,Glob,Grep"
             --allowedTools "Read,Glob,Grep"
@@ -758,7 +760,7 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           prompt: *claude_review_prompt
           claude_args: |
-            --max-turns 48
+            --max-turns ${{ env.CLAUDE_REVIEW_FULL_TURNS }}
             --model "${{ steps.claude_models.outputs.fallback_model }}"
             --tools "Read,Glob,Grep"
             --allowedTools "Read,Glob,Grep"

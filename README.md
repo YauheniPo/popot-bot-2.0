@@ -256,8 +256,8 @@ a model-specific failure but share the same account-wide free quota.
 
 | Reviewer | OpenRouter primary | Fallback provider | Fallback model |
 | --- | --- | --- | --- |
-| Direct API | `meta/muse-ember-1.1:free` | Nous | `upstage/solar-mini-4-5:free` |
-| Claude Code | `nvidia/nemotron-3.5-super-vl:free` | OpenRouter | `recursive/flint-v1.1:free` |
+| Direct API | `recursive/flint-v1.1:free` | Nous | `upstage/solar-mini-4-5:free` |
+| Claude Code | `nvidia/nemotron-3.5-lightning:free` | OpenRouter | `z-ai/glm-5.3:free` |
 | Observable | `nvidia/nemotron-3-ultra-550b-a55b:free` | OpenRouter | `google/gemma-4-31b-it:free` |
 
 GitHub Actions variables override the YAML defaults. Keep both in sync when
@@ -265,8 +265,7 @@ changing a route.
 Check [available endpoints](https://openrouter.ai/api/v1/models) and zero input
 and output prices before changing models. For Claude Code, check that the
 endpoint advertises `supports_tool_choice.function=true`. The tools probe
-forces a named function. Direct API uses Chat Completions without tools, so
-it can use Muse Ember even though its endpoints only allow automatic tool choice.
+forces a named function. Direct API uses Chat Completions without tools.
 Only a successful run confirms that a route works with the CI credentials
 and review contract.
 
@@ -320,8 +319,10 @@ diff is rejected.
 Calls without results, empty pages and reads of unrelated files do not count;
 Failure triggers the existing retry/fallback path.
 This is an input-access check, not a guarantee of exhaustive or accurate review.
-Claude Code caps each full attempt at ten minutes and individual SDK requests
-at 90 seconds. Full attempts request one JSON object in the final response
+Claude Code allows 90 seconds for response headers and 90 seconds of silence
+in a streaming response, with one SDK retry per failed request. Incoming bytes
+reset the idle timer, so the ten-minute step deadline still applies.
+Full attempts request one JSON object in the final response
 instead of relying on the SDK's optional `StructuredOutput` tool:
 Anthropic-compatible gateways can report success while omitting that field,
 causing the action to reject an otherwise recoverable response. The adapter
@@ -368,8 +369,9 @@ prove full diff coverage. These pages are input pagination within one session,
 not separate review jobs. The model must read
 all pages before exploring supporting files; the plan alone is not proof of
 reading or a completed review.
-Primary and fallback full attempts each have a ten-minute deadline and 48-turn
-limit; same-session completion has a two-minute deadline and three-turn limit.
+Primary and fallback full attempts each have a 16-turn limit to give the SDK
+time to save a terminal record before the ten-minute deadline. Same-session
+completion has a two-minute deadline and three-turn limit.
 A ready fallback is used after primary failure. One full reread per route is
 allowed only when a supported terminal SDK result proves the diff read was
 incomplete, even if the action step itself ended in failure. Timeouts without a
@@ -415,7 +417,7 @@ are never included in these diagnostics.
 
 Manual GitHub review and the Azure launcher use the same direct reviewer and
 each launch form defines its own `provider` and `model` defaults. Both default
-to `openrouter / meta/muse-ember-1.1:free`. To override a launch form's
+to `openrouter / recursive/flint-v1.1:free`. To override a launch form's
 defaults for a run, set both inputs in that form.
 The direct reviewer uses `DIRECT_REVIEW_MODEL` for every supported provider.
 The model validated by preflight is passed to the review step automatically.

@@ -1481,6 +1481,14 @@ class OllamaReviewTest(unittest.TestCase):
         )
         job = workflow["jobs"]["claude-code-plugin-review"]
         self.assertEqual(job["timeout-minutes"], "55")
+        env = job["env"]
+        # PR #118 lost both SDK records when GitHub killed the actions.
+        # Model a stream that stalls just after headers, including SDK retries.
+        idle_ms = int(env.get("CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS", "300000"))
+        retries = int(env.get("CLAUDE_CODE_MAX_RETRIES", "10"))
+        self.assertGreaterEqual(idle_ms, 10000)
+        self.assertGreaterEqual(retries, 0)
+        stall_ms = (int(env["API_TIMEOUT_MS"]) + idle_ms) * (1 + retries)
         action_steps = [
             step for step in job["steps"]
             if "anthropics/claude-code-action@" in step.get("uses", "")
@@ -1489,7 +1497,18 @@ class OllamaReviewTest(unittest.TestCase):
         for step in action_steps:
             with self.subTest(step=step["id"]):
                 finalization = step['id'].endswith('_finalize')
-                self.assertIn("--max-turns 3" if finalization else "--max-turns 48", step["with"]["claude_args"])
+                args = step["with"]["claude_args"]
+                if finalization:
+                    self.assertIn("--max-turns 3", args)
+                else:
+                    deadline = int(step["timeout-minutes"]) * 60
+                    self.assertLess(stall_ms, deadline * 1000)
+                    # A slow session averaging 30 s/turn should reach the SDK
+                    # turn limit while it can still save evidence for --resume.
+                    turns = int(env["CLAUDE_REVIEW_FULL_TURNS"])
+                    self.assertGreater(turns, 0)
+                    self.assertLess(turns * 30, deadline)
+                    self.assertIn("--max-turns ${{ env.CLAUDE_REVIEW_FULL_TURNS }}", args)
                 self.assertLessEqual(int(step['timeout-minutes']), 2 if finalization else 10)
                 self.assertEqual(
                     step["with"]["show_full_output"],
