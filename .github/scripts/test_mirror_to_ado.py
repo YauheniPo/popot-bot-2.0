@@ -1,20 +1,35 @@
-"""Exercise the mirror workflow without contacting Azure DevOps."""
+"""Exercise the Azure DevOps mirror workflow and push helper locally."""
 
+from __future__ import annotations
+
+import contextlib
+import io
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import yaml
 
+import mirror_to_ado
 
-class MirrorToAdoTests(unittest.TestCase):
+
+CONFLICT = "! [remote rejected] main -> main (TF401028: The reference has already been updated)\n"
+RETRY_MESSAGE = "Azure main changed during push. Retrying once in 2 seconds."
+
+
+def completed(returncode: int, output: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess([], returncode, stdout=output)
+
+
+class MirrorToAdoWorkflowTests(unittest.TestCase):
     def setUp(self):
         workflow = Path(__file__).parents[1] / "workflows/mirror-to-ado.yml"
         self.workflow = yaml.safe_load(workflow.read_text())
         self.steps = self.workflow["jobs"]["mirror"]["steps"]
-        self.script = self.steps[-1]["run"]
 
     def test_queued_runs_mirror_current_main_serially(self):
         concurrency = self.workflow["concurrency"]
@@ -23,64 +38,106 @@ class MirrorToAdoTests(unittest.TestCase):
         self.assertIs(concurrency["cancel-in-progress"], False)
         self.assertEqual(self.steps[0]["with"]["ref"], "refs/heads/main")
 
-    def test_retry_only_one_concurrent_update(self):
-        conflict = "! [remote rejected] main -> main (TF401028: The reference has already been updated)"
-        probe = r"""
-        sleep() { :; }
-        git() {
-          while [[ "$1" == -c ]]; do shift 2; done
-          [[ "$1" == push && "$3" == main && "$#" == 3 ]] || return 2
-          local error="$FIRST_ERROR"
-          if [[ -f pushes ]]; then error="$SECOND_ERROR"; fi
-          echo push >> pushes
-          if [[ -n "$error" ]]; then echo "$error" >&2; return 1; fi
-        }
-        """
-        for first, second, pushes in (
-            (conflict, "", 2),
-            (conflict, conflict, 2),
-            (conflict, "authentication failed", 2),
-            ("authentication failed", "", 1),
-            ("non-fast-forward", "", 1),
-            ("", "", 1),
-        ):
-            with self.subTest(first=first, second=second), tempfile.TemporaryDirectory() as directory:
-                result = subprocess.run(
-                    ["bash", "-ec", probe + self.script], cwd=directory, text=True, capture_output=True,
-                    env=dict(PATH=os.environ["PATH"], FIRST_ERROR=first, SECOND_ERROR=second), timeout=5,
-                )
-                final_error = second if pushes == 2 else first
-                self.assertEqual(result.returncode, 1 if final_error else 0, result.stderr)
-                if final_error:
-                    self.assertIn(final_error, result.stdout + result.stderr)
-                self.assertEqual((Path(directory) / "pushes").read_text().splitlines(), ["push"] * pushes)
+    def test_workflow_runs_the_tested_mirror_helper_with_the_ado_secret(self):
+        push_step = self.steps[-1]
+        self.assertEqual(push_step["run"], "python3 .github/scripts/mirror_to_ado.py")
+        self.assertEqual(push_step["env"], {"ADO_PAT": "${{ secrets.ADO_PAT }}"})
 
-    def test_only_the_mirror_push_has_an_azure_helper(self):
-        # Replace the push with a local lookup using the same Git options.
-        probe = r"""
-        git() {
-          local opts=()
-          while [[ "$1" == -c ]]; do opts+=("$1" "$2"); shift 2; done
-          if [[ "$1" == push ]]; then
-            if printf 'url=https://other.invalid/repo\n\n' |
-                command git "${opts[@]}" credential fill >/dev/null 2>&1; then
-              echo "Unexpected credentials for another host" >&2
-              return 1
-            fi
-            printf 'url=%s\n\n' "$2" | command git "${opts[@]}" credential fill
-          elif [[ "$1" == config ]]; then
-            command git config "${@:2}"
-          else
-            return 1
-          fi
-        }
-        """
-        with tempfile.TemporaryDirectory() as directory:
-            result = subprocess.run(
-                ["bash", "-ec", probe + self.script], cwd=directory, text=True, capture_output=True, timeout=10,
-                env=dict(PATH=os.environ["PATH"], HOME=directory, GIT_CONFIG_NOSYSTEM="1",
-                         GIT_TERMINAL_PROMPT="0", ADO_PAT="fixture"),
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("password=fixture", result.stdout.splitlines())
-            self.assertFalse((Path(directory) / ".gitconfig").exists())
+
+class MirrorPushTests(unittest.TestCase):
+    def run_main(self, *results):
+        with mock.patch.object(mirror_to_ado.subprocess, "run", side_effect=results) as run, \
+             mock.patch.object(mirror_to_ado.time, "sleep") as sleep, \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            status = mirror_to_ado.main()
+        return status, run, sleep, output.getvalue()
+
+    def test_push_command_is_scoped_to_the_ado_mirror(self):
+        command = mirror_to_ado.push_command()
+        self.assertEqual(command, [
+            "git", "-c", "credential.helper=", "-c", mirror_to_ado.CREDENTIAL_HELPER,
+            "push", mirror_to_ado.MIRROR_URL, "main",
+        ])
+        self.assertTrue(
+            mirror_to_ado.CREDENTIAL_HELPER.startswith("credential.https://dev.azure.com.helper=")
+        )
+
+    def test_successful_push_prints_output_without_retrying(self):
+        status, run, sleep, output = self.run_main(completed(0, "Everything up-to-date\n"))
+        self.assertEqual(status, 0)
+        self.assertEqual(output, "Everything up-to-date\n")
+        run.assert_called_once()
+        sleep.assert_not_called()
+        args, kwargs = run.call_args
+        self.assertEqual(args[0], mirror_to_ado.push_command())
+        self.assertEqual(kwargs["stdout"], subprocess.PIPE)
+        self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
+        self.assertIs(kwargs["text"], True)
+        self.assertIs(kwargs["check"], False)
+        self.assertEqual(kwargs["timeout"], mirror_to_ado.PUSH_TIMEOUT_SECONDS)
+
+    def test_retry_only_one_concurrent_update(self):
+        for first, second, pushes in (
+            (completed(1, CONFLICT), completed(0, "pushed\n"), 2),
+            (completed(1, CONFLICT), completed(1, CONFLICT), 2),
+            (completed(1, CONFLICT), completed(1, "authentication failed\n"), 2),
+            (completed(1, "authentication failed\n"), None, 1),
+            (completed(1, "non-fast-forward\n"), None, 1),
+            (completed(0, ""), None, 1),
+        ):
+            results = [first] if second is None else [first, second]
+            with self.subTest(first=first.stdout, second=second.stdout if second else None):
+                status, run, sleep, output = self.run_main(*results)
+                final = second if pushes == 2 else first
+                self.assertEqual(status, final.returncode, output)
+                self.assertEqual(run.call_count, pushes)
+                self.assertEqual(sleep.call_count, 1 if pushes == 2 else 0)
+                self.assertIn(first.stdout, output)
+                if pushes == 2:
+                    sleep.assert_called_once_with(mirror_to_ado.RETRY_DELAY_SECONDS)
+                    self.assertIn(RETRY_MESSAGE, output)
+                    self.assertIn(second.stdout, output)
+
+    def test_push_timeout_is_reported_without_retrying(self):
+        timeout = subprocess.TimeoutExpired(["git", "push"], mirror_to_ado.PUSH_TIMEOUT_SECONDS)
+        status, run, sleep, output = self.run_main(timeout)
+        self.assertEqual(status, mirror_to_ado.TIMEOUT_EXIT_CODE)
+        self.assertNotEqual(status, 0)
+        self.assertEqual(run.call_count, 1)
+        sleep.assert_not_called()
+        self.assertIn("timed out", output)
+
+    def test_credential_helper_only_answers_for_the_ado_mirror(self):
+        for url, allowed in (
+            ("https://other.invalid/repo", False),
+            (mirror_to_ado.MIRROR_URL, True),
+        ):
+            with self.subTest(url=url), tempfile.TemporaryDirectory() as directory:
+                result = subprocess.run(
+                    ["git", "-c", "credential.helper=", "-c", mirror_to_ado.CREDENTIAL_HELPER,
+                     "credential", "fill"],
+                    input=f"url={url}\n\n", cwd=directory, text=True, capture_output=True,
+                    env=dict(PATH=os.environ["PATH"], HOME=directory, GIT_CONFIG_NOSYSTEM="1",
+                             GIT_TERMINAL_PROMPT="0", ADO_PAT="fixture"),
+                    timeout=10, check=False,
+                )
+                if allowed:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("password=fixture", result.stdout.splitlines())
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("password=fixture", result.stdout)
+                self.assertFalse((Path(directory) / ".gitconfig").exists())
+
+    def test_module_entrypoint_propagates_push_status(self):
+        for returncode in (0, 1):
+            with self.subTest(returncode=returncode), \
+                 mock.patch.object(subprocess, "run", return_value=completed(returncode)), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as exit_info:
+                    runpy.run_path(str(mirror_to_ado.__file__), run_name="__main__")
+                self.assertEqual(exit_info.exception.code, returncode)
+
+
+if __name__ == "__main__":
+    unittest.main()
