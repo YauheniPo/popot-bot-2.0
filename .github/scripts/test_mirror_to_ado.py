@@ -41,26 +41,65 @@ class MirrorToAdoWorkflowTests(unittest.TestCase):
     def test_workflow_runs_the_tested_mirror_helper_with_the_ado_secret(self):
         push_step = self.steps[-1]
         self.assertEqual(push_step["run"], "python3 .github/scripts/mirror_to_ado.py")
-        self.assertEqual(push_step["env"], {"ADO_PAT": "${{ secrets.ADO_PAT }}"})
+        self.assertEqual(push_step["env"], {
+            "ADO_PAT": "${{ secrets.ADO_PAT }}",
+            "ADO_USERNAME": "${{ github.repository_owner }}",
+        })
 
 
 class MirrorPushTests(unittest.TestCase):
     def run_main(self, *results):
-        with mock.patch.object(mirror_to_ado.subprocess, "run", side_effect=results) as run, \
+        with mock.patch.dict(os.environ, {mirror_to_ado.ADO_USERNAME_ENV: "octocat"}), \
+             mock.patch.object(mirror_to_ado.subprocess, "run", side_effect=results) as run, \
              mock.patch.object(mirror_to_ado.time, "sleep") as sleep, \
              contextlib.redirect_stdout(io.StringIO()) as output:
             status = mirror_to_ado.main()
         return status, run, sleep, output.getvalue()
 
     def test_push_command_is_scoped_to_the_ado_mirror(self):
-        command = mirror_to_ado.push_command()
+        command = mirror_to_ado.push_command("octocat")
         self.assertEqual(command, [
-            "git", "-c", "credential.helper=", "-c", mirror_to_ado.CREDENTIAL_HELPER,
+            "git", "-c", "credential.helper=", "-c", mirror_to_ado.credential_helper("octocat"),
             "push", mirror_to_ado.MIRROR_URL, "main",
         ])
         self.assertTrue(
-            mirror_to_ado.CREDENTIAL_HELPER.startswith("credential.https://dev.azure.com.helper=")
+            mirror_to_ado.credential_helper("octocat").startswith(
+                "credential.https://dev.azure.com.helper="
+            )
         )
+
+    def test_credential_helper_uses_configured_github_account(self):
+        self.assertEqual(
+            mirror_to_ado.credential_helper("octocat"),
+            'credential.https://dev.azure.com.helper=!f() { echo "username=octocat"; '
+            'echo "password=$ADO_PAT"; }; f',
+        )
+
+    def test_github_account_comes_from_environment(self):
+        for username in ("octocat", "my-org-1", "a", "a" * 39):
+            with self.subTest(username=username), \
+                 mock.patch.dict(os.environ, {mirror_to_ado.ADO_USERNAME_ENV: username}, clear=True):
+                self.assertEqual(mirror_to_ado.ado_username(), username)
+
+    def test_missing_or_invalid_github_username_fails_before_push(self):
+        for value in (
+            None, "", "bad user", "-leading", "trailing-", "double--hyphen", "user;echo", "a" * 40,
+        ):
+            env = {} if value is None else {mirror_to_ado.ADO_USERNAME_ENV: value}
+            with self.subTest(value=value), mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(mirror_to_ado.subprocess, "run") as run, \
+                 contextlib.redirect_stderr(io.StringIO()) as error:
+                status = mirror_to_ado.main()
+            self.assertEqual(status, mirror_to_ado.CONFIGURATION_EXIT_CODE)
+            self.assertEqual(
+                error.getvalue().strip(),
+                "ADO_USERNAME must be a valid GitHub account login",
+            )
+            run.assert_not_called()
+
+    def test_credential_helper_rejects_unsafe_username(self):
+        with self.assertRaisesRegex(ValueError, "ADO_USERNAME must be a valid GitHub account login"):
+            mirror_to_ado.credential_helper('octocat"; echo injected')
 
     def test_successful_push_prints_output_without_retrying(self):
         status, run, sleep, output = self.run_main(completed(0, "Everything up-to-date\n"))
@@ -69,7 +108,7 @@ class MirrorPushTests(unittest.TestCase):
         run.assert_called_once()
         sleep.assert_not_called()
         args, kwargs = run.call_args
-        self.assertEqual(args[0], mirror_to_ado.push_command())
+        self.assertEqual(args[0], mirror_to_ado.push_command("octocat"))
         self.assertEqual(kwargs["stdout"], subprocess.PIPE)
         self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
         self.assertIs(kwargs["text"], True)
@@ -114,7 +153,7 @@ class MirrorPushTests(unittest.TestCase):
         ):
             with self.subTest(url=url), tempfile.TemporaryDirectory() as directory:
                 result = subprocess.run(
-                    ["git", "-c", "credential.helper=", "-c", mirror_to_ado.CREDENTIAL_HELPER,
+                    ["git", "-c", "credential.helper=", "-c", mirror_to_ado.credential_helper("octocat"),
                      "credential", "fill"],
                     input=f"url={url}\n\n", cwd=directory, text=True, capture_output=True,
                     env=dict(PATH=os.environ["PATH"], HOME=directory, GIT_CONFIG_NOSYSTEM="1",
@@ -123,15 +162,18 @@ class MirrorPushTests(unittest.TestCase):
                 )
                 if allowed:
                     self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("username=octocat", result.stdout.splitlines())
                     self.assertIn("password=fixture", result.stdout.splitlines())
                 else:
                     self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("username=octocat", result.stdout)
                     self.assertNotIn("password=fixture", result.stdout)
                 self.assertFalse((Path(directory) / ".gitconfig").exists())
 
     def test_module_entrypoint_propagates_push_status(self):
         for returncode in (0, 1):
             with self.subTest(returncode=returncode), \
+                 mock.patch.dict(os.environ, {mirror_to_ado.ADO_USERNAME_ENV: "octocat"}), \
                  mock.patch.object(subprocess, "run", return_value=completed(returncode)), \
                  contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaises(SystemExit) as exit_info:

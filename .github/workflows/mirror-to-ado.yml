@@ -33,4 +33,5 @@ jobs:
       - name: Push main to ADO
         env:
           ADO_PAT: ${{ secrets.ADO_PAT }}
+          ADO_USERNAME: ${{ github.repository_owner }}
         run: python3 .github/scripts/mirror_to_ado.py

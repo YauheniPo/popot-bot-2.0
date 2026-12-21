@@ -734,9 +734,12 @@ used by a particular run.
 ## Azure DevOps mirror
 
 The [mirror workflow](.github/workflows/mirror-to-ado.yml) runs one push at a
-time. Queued runs check out the current GitHub `main` when they start. If Azure
-reports a concurrent update (`TF401028`), the workflow retries once after two
-seconds. It never force-pushes. Other errors and failed retries fail the job.
+time. Queued runs check out the current GitHub `main` when they start. The
+workflow passes the GitHub repository owner as `ADO_USERNAME`; the helper
+validates it as a GitHub account login and fails before pushing if it is
+missing or malformed. If Azure reports a concurrent update (`TF401028`), the
+workflow retries once after two seconds. It never force-pushes. Other errors
+and failed retries fail the job.
 
 ## GitHub Actions allowlist
 
