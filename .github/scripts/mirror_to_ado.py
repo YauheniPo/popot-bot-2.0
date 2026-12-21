@@ -7,9 +7,11 @@ import subprocess
 import time
 
 MIRROR_URL = "https://dev.azure.com/YauheniPo/popot-bot-2.0/_git/popot-bot-2.0"
+ADO_USERNAME = "YauheniPo"
+ADO_PAT_ENV = "ADO_PAT"
 CREDENTIAL_HELPER = (
     "credential.https://dev.azure.com.helper="
-    '!f() { echo "username=YauheniPo"; echo "password=$ADO_PAT"; }; f'
+    f'!f() {{ echo "username={ADO_USERNAME}"; echo "password=${ADO_PAT_ENV}"; }}; f'
 )
 CONCURRENT_UPDATE_ERROR = "TF401028:"
 RETRY_DELAY_SECONDS = 2
