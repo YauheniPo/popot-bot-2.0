@@ -368,7 +368,7 @@ with tempfile.TemporaryDirectory() as directory:
     def test_native_full_backup_walker_agrees_with_update_verifier(self):
         # Execute the pinned source's real walker and its constants without
         # importing the unrelated CLI/provider dependency graph.
-        from hermes_cli.backup_staging import prune_backup_staging, reclaim_backup_staging, staged_backup_file
+        from hermes_cli.backup_staging import prune_backup_staging, staged_backup_file, sweep_backup_folders
         from hermes_cli.home_data_layout import is_proxy_token_path
         from hermes_cli.profiles_initialization import is_profile_staging
 
@@ -376,13 +376,13 @@ with tempfile.TemporaryDirectory() as directory:
                  "_EXCLUDED_BACKUP_ROOT_DIRS", "_KEPT_CACHE_SUBDIRS", "_in_excluded_root_dir",
                  "_SQLITE_SIDECAR_SUFFIXES", "_EXCLUDED_SUFFIXES", "_EXCLUDED_NAMES",
                  "_EXCLUDED_PREFIXES", "_is_non_regular_path", "_is_link_path", "_should_exclude", "_iter_backup_files",
-                 "LOCAL_RUNTIME_ROOT_DIRS", "RETIRED_GENERATION_DIR_SUFFIX",
+                 "DISK_RESERVE_NAME", "LOCAL_RUNTIME_ROOT_DIRS", "RETIRED_GENERATION_DIR_SUFFIX",
                  "PM_RUNTIME_ROOT_DIRS", "SECRET_CACHE_FILES", "profile_root_entry", "GENERATED_SUBDIR",
                  "HOST_MANAGED_ROOT_DIRS", "BRIDGE_LOG_PARTS", "PROVIDER_PLUGIN_SNAPSHOT_PARTS",
                  "_PRE_UPDATE_BACKUPS_DIR"}
         namespace = {"Path": Path, "os": os, "stat": stat, "suppress": contextlib.suppress,
                      "is_proxy_token_path": is_proxy_token_path, "is_profile_staging": is_profile_staging,
-                     "prune_backup_staging": prune_backup_staging, "reclaim_backup_staging": reclaim_backup_staging}
+                     "prune_backup_staging": prune_backup_staging, "sweep_backup_folders": sweep_backup_folders}
         for source in ("agent/provider_media.py", "hermes_constants.py", "persistence/sqlite/_state/dbfile.py",
                        "hermes_cli/home_data_layout.py", "hermes_cli/backup.py"):
             tree = ast.parse(self.patched_source(source))
@@ -402,7 +402,7 @@ with tempfile.TemporaryDirectory() as directory:
                              "images", "audio", "videos", "documents", "screenshots", "citations")
             for prefix in ("", "skills/custom/", *(f"profiles/{name}/" for name in profile_names)):
                 for relative in ("config.yaml", "SOUL.md", "gateway.lock", "personal.lock", "hermes-agent/SKILL.md", "node/bin/node",
-                                 "models/model", "runtimes/tool", "cache/catalog.json", "cache/delegation/task.log",
+                                 "models/model", "runtimes/tool", ".disk_reserve", "cache/catalog.json", "cache/delegation/task.log",
                                  "cache/images/photo", "cache/audio/message", "cache/videos/clip",
                                  "cache/documents/file", "cache/screenshots/screen", "cache/citations/evidence",
                                  "tools/python/runtime", "installs/runtime/dependency", "cache/generated/image.png",
@@ -421,6 +421,7 @@ with tempfile.TemporaryDirectory() as directory:
             old_snapshot = verifier.create_snapshot(home)
             self.assertIn("runtime/provider-plugins/stamp", old_snapshot["files"])
             staging_source.touch()
+            (home / "hermes-agent/hermes_constants.py").write_text(self.patched_source("hermes_constants.py"))
             (staging_source.parent / 'backup.py').write_text(self.patched_source('hermes_cli/backup.py'))
             archive_path = home.parent / "backup.zip"
             fake_stage = home / (".hermes-backup-stage-" + "0" * 32)
@@ -1100,7 +1101,7 @@ with tempfile.TemporaryDirectory() as directory:
                 for thread in (None, "123"):
                     target = SimpleNamespace(job={"id": "job"}, platform="telegram", thread_id=thread,
                         chat_id="42", runtime_adapter=None, loop=None, origin_target=False,
-                        run_session_id=None,
+                        run_session_id=None, is_relay=False,
                         notify_delivery=ns["_cron_delivery_notify_enabled"](config))
                     _, metadata, media = ns["_live_route_metadata"](target)
                     for routed in (metadata, media):
@@ -1207,7 +1208,7 @@ with tempfile.TemporaryDirectory() as directory:
         tree = ast.parse(self.patched_source("tools/cronjob_tools.py"))
         names = {"_manual_run_completion", "_latest_job_output_excerpt", "_manual_run_delivery_note"}
         selected = [node for node in tree.body if getattr(node, "name", "") in names]
-        namespace = {"time": SimpleNamespace(time=lambda: 100), "Path": Path,
+        namespace = {"time": SimpleNamespace(time=lambda: 100),
                      "_run_session_usage": lambda *a: {},
                      "get_job": lambda *a: {"last_status": "ok", "next_run_at": "later"}}
         exec("from __future__ import annotations\n" + ast.unparse(ast.Module(body=selected, type_ignores=[])), namespace)
@@ -1245,10 +1246,9 @@ with tempfile.TemporaryDirectory() as directory:
             current = job_dir / "current.md"
             current.write_text("# Cron Job: Fitness\n## Prompt\nINTERNAL INSTRUCTIONS\n## Response\nNEW REPORT")
             (job_dir / "z-later.md").write_text("UNRELATED REPORT")
-            modules = {"cron.jobs": SimpleNamespace(get_cron_output_dir=lambda: root)}
             result = {"success": True, "execution_id": "exec-1", "execution_status": "completed",
                       "delivery_outcome": "not_configured", "output_file": str(current)}
-            with mock.patch.dict(sys.modules, modules):
+            with mock.patch("cron.jobs.get_cron_output_dir", return_value=root):
                 completion = ns["_manual_run_completion"](result, "job-1", "Fitness", "local", 90)
                 result["delivery_outcome"] = "delivered"
                 external = ns["_manual_run_completion"](result, "job-1", "Fitness", "telegram:123", 90)
@@ -1257,6 +1257,46 @@ with tempfile.TemporaryDirectory() as directory:
             self.assertIn("NEW REPORT", completion["summary"])
             self.assertNotIn("INTERNAL INSTRUCTIONS", completion["summary"])
             self.assertNotIn("UNRELATED REPORT", completion["summary"])
+
+    def test_manual_completion_checks_external_failure_belongs_to_this_run(self):
+        ns = self.manual_completion()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "job-1" / "report.md"
+            path.parent.mkdir()
+            path.write_text("THIS REPORT")
+            result = {"success": True, "execution_id": "exec-1", "execution_status": "completed",
+                      "delivery_outcome": "failed", "output_file": str(path)}
+            state = {"last_delivery_reached_none": True, "last_delivery_reached_none_execution_id": "exec-1"}
+            ns["get_job"] = lambda _: state
+            ns["latest_execution"] = lambda _: {"id": "exec-1"}
+            with mock.patch("cron.jobs.get_cron_output_dir", return_value=root):
+                def summary():
+                    return ns["_manual_run_completion"](result, "job-1", "Fitness", "telegram:123", 90, "exec-1")["summary"]
+
+                self.assertIn("THIS REPORT", summary())
+                state["last_delivery_reached_none_execution_id"] = "previous"
+                self.assertNotIn("THIS REPORT", summary())
+                state["last_delivery_reached_none_execution_id"] = "exec-1"
+                ns["latest_execution"] = lambda _: {"id": "newer"}
+                self.assertNotIn("THIS REPORT", summary())
+
+    def test_manual_completion_respects_response_frames_and_rejects_truncated_output(self):
+        ns = self.manual_completion()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "job-1" / "report.md"
+            path.parent.mkdir()
+            prompt = "INTERNAL\n## Response\nNOT THE ANSWER"
+            answer = "First part\n## Response\nSecond part"
+            document = (f"# Cron Job: Fitness\n**Prompt Characters:** {len(prompt)}\n## Prompt\n\n{prompt}\n\n"
+                        f"**Response Characters:** {len(answer)}\n## Response\n\n{answer}\n")
+            with mock.patch("cron.jobs.get_cron_output_dir", return_value=root):
+                read = ns["_latest_job_output_excerpt"]
+                path.write_text(document)
+                self.assertEqual(read("job-1", output_file=path), answer)
+                path.write_text(document[:-5])
+                self.assertIsNone(read("job-1", output_file=path))
 
     def test_competitor_scheduler_renders_artifact_before_delivery_and_checkpoints(self):
         fixture, ns, secrets, terminal = self.competitor_scheduler()
@@ -1368,11 +1408,12 @@ with tempfile.TemporaryDirectory() as directory:
         report = 'News\n\nCronjob Response: Fitness\nCompany checklist'
         with mock.patch.dict(os.environ, {"_HERMES_CRON_EXTERNAL_WORKER": "exec"}), mock.patch.dict(
             sys.modules, {"cron.delivery_queue": SimpleNamespace(
-                enqueue_and_wait=enqueue, get_status=lambda *a: {"status": "delivered"}),
+                enqueue_worker_delivery=enqueue, get_status=lambda *a: {"status": "delivered"}),
                 "cron.jobs": SimpleNamespace(get_job=lambda *a: {"last_delivery_unverified": receipts})}
         ):
             self.assertIsNone(ns["_deliver_result"](job, report))
         enqueue.assert_called_once()
+        self.assertEqual(enqueue.call_args.kwargs["target_count"], 1)
         self.assertEqual(enqueue.call_args.args[2], report)
         self.assertTrue(enqueue.call_args.args[1]['_competitor_split_report'])
         self.assertEqual(job.get("last_delivery_unverified"), receipts)

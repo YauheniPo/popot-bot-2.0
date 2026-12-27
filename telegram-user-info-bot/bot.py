@@ -32,7 +32,7 @@ WEBHOOK_CONFLICT_MARKER = (
     "getUpdates: Conflict: can't use getUpdates method while webhook is active"
 )
 PROFILE_PAGE_SIZE = 100
-REPORT_SCHEMA_VERSION = 4
+REPORT_SCHEMA_VERSION = 5
 BOT_API_REFERENCE = "https://core.telegram.org/bots/api"
 NOMINATIM_REVERSE_URL = "https://nominatim.openstreetmap.org/reverse"
 NOMINATIM_ATTRIBUTION = "© OpenStreetMap contributors"
@@ -55,16 +55,6 @@ KNOWN_USER_FIELDS = (
     "language_code",
     "is_premium",
     "added_to_attachment_menu",
-    "can_join_groups",
-    "can_read_all_group_messages",
-    "supports_guest_queries",
-    "supports_inline_queries",
-    "can_connect_to_business",
-    "has_main_web_app",
-    "has_topics_enabled",
-    "allows_users_to_create_topics",
-    "can_manage_bots",
-    "supports_join_request_queries",
 )
 
 KNOWN_CHAT_FULL_INFO_FIELDS = (
@@ -102,7 +92,6 @@ KNOWN_CHAT_FULL_INFO_FIELDS = (
     "pinned_message",
     "permissions",
     "accepted_gift_types",
-    "can_send_gift",
     "can_send_paid_media",
     "slow_mode_delay",
     "unrestrict_boost_count",
@@ -122,6 +111,8 @@ KNOWN_CHAT_FULL_INFO_FIELDS = (
     "paid_message_star_count",
     "guard_bot",
     "community",
+    "ton_wallet_card",
+    "share_theme",
 )
 
 DATA_ACCESS_NOTES = {

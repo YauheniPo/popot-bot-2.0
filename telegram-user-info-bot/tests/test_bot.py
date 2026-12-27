@@ -133,6 +133,29 @@ class FakeHandlerAPI(FakeAPI):
 
 
 class CollectUserReportTest(unittest.TestCase):
+    def test_report_distinguishes_chat_fields_from_bot_capabilities(self) -> None:
+        api = FakeAPI()
+        chat = {"id": 42, "type": "private"}
+        full_chat = {**chat, "share_theme": {"type": "emoji", "emojis": []}, "future_field": True}
+        original_call = api.call
+
+        def call(method: str, *args: Any, **kwargs: Any) -> Any:
+            return full_chat if method == "getChat" else original_call(method, *args, **kwargs)
+
+        with patch.object(api, "call", side_effect=call):
+            report = collect_user_report(
+                api,  # type: ignore[arg-type]
+                {"id": 42, "is_bot": False, "first_name": "Alice"},
+                chat,
+            )
+        self.assertNotIn("can_join_groups", report["user"]["known_fields"])
+        self.assertNotIn("supports_join_request_queries", report["user"]["field_availability"])
+        self.assertEqual(full_chat, report["chat_full_info"]["data"])
+        fields = report["chat_full_info"]["field_availability"]
+        self.assertEqual(fields["share_theme"], {"returned": True, "value": full_chat["share_theme"]})
+        self.assertEqual(fields["ton_wallet_card"], {"returned": False, "value": None})
+        self.assertNotIn("can_send_gift", fields)
+
     def test_collects_every_profile_photo_page(self) -> None:
         api = FakeAPI()
 

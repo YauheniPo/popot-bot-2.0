@@ -130,21 +130,38 @@ def _is_backup_stage(path: Path) -> bool:
         return False
 
 
-def _excluded_profile_path(parts: tuple[str, ...]) -> bool:
-    # Match the native walker's staging and proxy rules only at profile roots.
+def _excluded_profile_path(parts: tuple[str, ...], disk_reserve: bool) -> bool:
+    # Only the proxy-token rule folds case in the native walker.
     if len(parts) >= 2 and parts[0] == "profiles" and parts[1].startswith(".") and ".staging-" in parts[1]:
         return True
+    if disk_reserve:
+        root_entry = parts[2] if len(parts) >= 3 and parts[0] == "profiles" else parts[0]
+        if root_entry == ".disk_reserve":
+            return True
     entry = parts[2] if len(parts) >= 3 and parts[0].casefold() == "profiles" else parts[0]
     name = entry.casefold()
     return name == "proxy_token" or (name.startswith(".proxy_token.") and name.endswith(".tmp"))
 
 
-def _walker_excludes_profile_paths(walker: Path) -> bool:
+def _profile_exclusions(cli: Path) -> tuple[bool, bool]:
+    """Detect staging/proxy and disk reserve rules without importing installed code."""
     # 1.0.0 already has backup_staging.py but still archives these paths.
+    walker = cli / "backup.py"
     if walker.is_symlink() or not walker.is_file():
-        return False
+        return False, False
     source = walker.read_bytes()
-    return b"is_proxy_token_path(parts)" in source and b"is_profile_staging(parts)" in source
+    if b"is_proxy_token_path(parts)" not in source or b"is_profile_staging(parts)" not in source:
+        return False, False
+    # Older walkers also import LOCAL_RUNTIME_ROOT_DIRS, without the reserve.
+    constants = cli.parent / "hermes_constants.py"
+    if (b"_EXCLUDED_ROOT_DIRS = LOCAL_RUNTIME_ROOT_DIRS" not in source
+            or constants.is_symlink() or not constants.is_file()):
+        return True, False
+    source = constants.read_bytes()
+    disk_reserve = (b'DISK_RESERVE_NAME = ".disk_reserve"' in source
+                    and any(line.startswith(b"LOCAL_RUNTIME_ROOT_DIRS") and b"DISK_RESERVE_NAME" in line
+                            for line in source.splitlines()))
+    return True, disk_reserve
 
 
 def _inventory_directory(root: Path) -> list[Path]:
@@ -155,7 +172,7 @@ def _inventory_directory(root: Path) -> list[Path]:
     # deployment bundle already targets a newer version.
     cli = root / "hermes-agent/hermes_cli"
     current_backup = (cli / "backup_staging.py").is_file()
-    profile_exclusions = current_backup and _walker_excludes_profile_paths(cli / "backup.py")
+    profile_exclusions, disk_reserve = _profile_exclusions(cli) if current_backup else (False, False)
     for directory, directory_names, file_names in os.walk(root, followlinks=False):
         current = Path(directory)
         parts = current.relative_to(root).parts
@@ -164,12 +181,12 @@ def _inventory_directory(root: Path) -> list[Path]:
             for name in directory_names
             if name not in EXCLUDED_DIRECTORIES
             and not (current / name).is_symlink()
-            and not (profile_exclusions and _excluded_profile_path((*parts, name)))
+            and not (profile_exclusions and _excluded_profile_path((*parts, name), disk_reserve))
             and not _excluded_runtime_path((current / name).relative_to(root), pm_runtime, current_backup)
             and not (current_backup and _is_backup_stage(current / name))
         ]
         for name in file_names:
-            if profile_exclusions and _excluded_profile_path((*parts, name)):
+            if profile_exclusions and _excluded_profile_path((*parts, name), disk_reserve):
                 continue
             path = _archivable_file(root, current, name, pm_runtime, current_backup)
             if path is not None:

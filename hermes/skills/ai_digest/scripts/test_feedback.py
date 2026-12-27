@@ -133,6 +133,18 @@ class FeedbackTests(unittest.TestCase):
         self.assertLess(preference_bonus(next_stocks, history), 0)
         self.assertGreater(preference_bonus(next_tool, history), preference_bonus(next_stocks, history))
 
+    def test_x_ratings_follow_content_instead_of_the_account(self):
+        old = dict(title="Codex rate limits", evidence="Codex rate limits increased",
+                   category="practice", source_ids=["author"], url="https://x.com/author/status/1")
+        post = dict(old, url="https://x.com/author/status/2", evidence_kind="x_post",
+                    title="Merry Christmas", evidence="Merry Christmas")
+        history = [dict(old, score=3)]
+        self.assertEqual(preference_bonus(post, history), 0)
+        reply = dict(post, title="Doubled", evidence="Doubled",
+                     x_reply_to={"text": "What about Codex rate limits?"})
+        self.assertGreater(preference_bonus(reply, history), 0)
+        self.assertLess(preference_bonus(reply, [dict(old, score=1)]), 0)
+
     def test_delivery_sends_each_item_once_and_records_message(self):
         raw = self.state / f"raw-{self.RUN_ID}.json"
         raw.write_text(json.dumps({"run_id": self.RUN_ID, "items": [self.item]}))

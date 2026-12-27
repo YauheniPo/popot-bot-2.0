@@ -49,6 +49,7 @@ class CollectNewsTests(unittest.TestCase):
                               "assert '--subreddits=LocalLLaMA,MachineLearning' in sys.argv\n"
                               "assert '--days=1' in sys.argv and '--search=reddit,hackernews' in sys.argv\n"
                               "assert '--no-browser-cookies' in sys.argv and '--research-only' in sys.argv\n"
+                              "assert os.environ['LAST30DAYS_ENGINE'] == 'python'\n"
                               "assert os.path.samefile(os.getcwd(), os.environ['HOME']) and 'TEST_SECRET' not in os.environ\n"
                               + "print(" + repr(json.dumps(payload)) + ")")
             with patch.dict("os.environ", AI_DIGEST_LAST30DAYS_SCRIPT=str(engine),
@@ -207,11 +208,16 @@ class CollectNewsTests(unittest.TestCase):
             return json.dumps({"id_str": key, "user": {"screen_name": "selected"},
                                "in_reply_to_status_id_str": parent_id, "in_reply_to_screen_name": "Engineer",
                                "parent": {"id_str": parent_id, "user": {"screen_name": "Engineer"},
-                                          "text": "Does it work offline?"},
+                                          "text": "Does Codex work offline?"},
                                "quoted_tweet": {"text": "Unrelated quote"}}).encode()
 
-        with patch("collect_news._public_url"), patch.dict("os.environ", AI_DIGEST_SEARCH_URL="https://search.test"):
-            result = collect(config, now=NOW, fetch=fetch)
+        history = [{"title": "Local coding agents", "score": 3, "url": "https://example.test/old"}]
+        with patch("collect_news._public_url"), patch.dict("os.environ", AI_DIGEST_SEARCH_URL="https://search.test"), \
+                patch("selection._ask_hermes", return_value=[0]) as ask:
+            result = collect(config, now=NOW, fetch=fetch, history=history)
+        candidate, = ask.call_args.args[0]["candidates"]
+        self.assertEqual(candidate["reply_to"], "Does Codex work offline?")
+        self.assertEqual(candidate["excerpt"], "Yes, on Linux.")
         item, = result["items"]
         self.assertEqual((item["primary_source"], item["url"], item["evidence"]),
                          ("@Selected", url, "Yes, on Linux."))
@@ -220,12 +226,12 @@ class CollectNewsTests(unittest.TestCase):
         self.assertEqual(result["request_report"]["by_host"]["cdn.syndication.twimg.com"]["ok"], 1)
         for analysis in ("Автор подтвердил поддержку Linux.", ""):
             card = _card_text(item, 1, 1, analysis)
-            for value in ("@Selected", "Yes, on Linux.", url, "@Engineer", "Does it work offline?", parent_url):
+            for value in ("@Selected", "Yes, on Linux.", url, "@Engineer", "Does Codex work offline?", parent_url):
                 self.assertIn(value, card)
             self.assertNotIn("Unrelated quote", card)
 
     def test_x_context_skips_unrelated_urls_and_bounds_long_self_replies(self):
-        from collect_news import _hydrate_items
+        from collect_news import _hydrate_x_posts
         from feedback import _card_text
         key = "1720000000000000002"
         url = f"https://x.com/Selected/status/{key}"
@@ -236,7 +242,7 @@ class CollectNewsTests(unittest.TestCase):
         post = {"id_str": key, "user": parent["user"], "in_reply_to_status_id_str": parent["id_str"],
                 "parent": parent}
         fetch = MagicMock(return_value=json.dumps(post).encode())
-        _hydrate_items([dict(item, url="https://example.org/status/" + key), item], {}, fetch)
+        _hydrate_x_posts([dict(item, url="https://example.org/status/" + key), item], {}, fetch)
         fetch.assert_called_once()
         card = _card_text(item, 1, 1)
         self.assertIn("@Selected", card)
@@ -244,8 +250,53 @@ class CollectNewsTests(unittest.TestCase):
         self.assertIn("…", card)
         self.assertNotIn("end of post", card)
 
+    def test_x_dated_search_with_unavailable_context_keeps_only_standalone_news(self):
+        source = {"id": "selected", "type": "searxng", "query": "site:x.com/Selected AI",
+                  "x_account": "Selected"}
+        key = (int(NOW.timestamp() * 1000) - 1288834974657) << 22
+        texts = ["Merry Christmas", "Second reset landing tomorrow", "Codex doubled API rate limits"]
+        posts = {f"https://x.com/Selected/status/{key-i}": text for i, text in enumerate(texts)}
+
+        def fetch(address, _size):
+            query = parse_qs(urlsplit(address).query)
+            if "q" in query:
+                results = [] if query["q"] == [source["query"]] else [{"url": url} for url in posts]
+                return json.dumps({"results": results}).encode()
+            if "url" in query:
+                return json.dumps({"author_url": "https://x.com/Selected",
+                                   "html": "<p>" + posts[query["url"][0]] + "</p>"}).encode()
+            self.assertEqual(urlsplit(address).hostname, "cdn.syndication.twimg.com")
+            raise TimeoutError("unavailable")
+
+        with patch("collect_news._public_url"), patch.dict("os.environ", AI_DIGEST_SEARCH_URL="https://search.test"), \
+                patch("selection._ask_hermes", side_effect=TimeoutError("private")):
+            result = collect({"version": 1, "sources": [source]}, now=NOW, fetch=fetch,
+                             history=[{"url": "https://example.test/old", "score": 3, "title": "Codex"}])
+        item, = result["items"]
+        self.assertEqual(item["evidence"], texts[-1])
+        self.assertIn("x_context_issue", item)
+        self.assertEqual(result["selection"]["x_filtered"], 2)
+        self.assertEqual(result["selection"]["fallback_reason"], "timeout")
+        self.assertEqual(result["source_stats"]["selected"]["selected"], 1)
+        self.assertEqual(result["request_report"]["by_host"]["cdn.syndication.twimg.com"]["failed"], 3)
+
+    def test_x_context_budget_favors_newest_and_marks_unchecked_posts(self):
+        from collect_news import _hydrate_x_posts
+        older, newer = [
+            {"url": f"https://x.com/Selected/status/{key}", "published_at": published,
+             "evidence_kind": "x_post"}
+            for key, published in [(1720000000000000001, "2026-09-25T10:00:00Z"),
+                                   (1720000000000000002, "2026-09-25T11:00:00Z")]]
+        fetch = MagicMock(return_value=json.dumps({"id_str": newer["url"].split("/")[-1],
+                                                   "user": {"screen_name": "Selected"}}).encode())
+        with patch("selection.MAX_GROUP_CANDIDATES", 1):
+            _hydrate_x_posts([older, newer], {}, fetch)
+        fetch.assert_called_once()
+        self.assertIn("x_context_issue", older)
+        self.assertNotIn("x_context_issue", newer)
+
     def test_x_context_only_uses_a_matching_reply_and_parent(self):
-        from collect_news import _hydrate_items
+        from collect_news import _hydrate_x_posts
         from feedback import _card_text
         key = "1720000000000000002"
         url = f"https://x.com/Selected/status/{key}"
@@ -269,7 +320,7 @@ class CollectNewsTests(unittest.TestCase):
                 item = {"url": url, "urls": [url], "evidence_kind": "x_post", "title": "Public reply",
                         "evidence": "Verified text", "full_text_available": False}
                 fetch = MagicMock(side_effect=[payload if isinstance(payload, Exception) else json.dumps(payload).encode()])
-                _hydrate_items([item], {}, fetch)
+                _hydrate_x_posts([item], {}, fetch)
                 fetch.assert_called_once()
                 card = _card_text(item, 1, 1)
                 self.assertIn("Verified text", card)
@@ -286,7 +337,7 @@ class CollectNewsTests(unittest.TestCase):
                     self.assertNotIn("Не удалось проверить", card)
 
     def test_x_identifiers_require_ascii(self):
-        from collect_news import _hydrate_items, _x_author
+        from collect_news import _hydrate_x_posts, _x_author
         key = "1720000000000000002"
         url = f"https://x.com/Selected/status/{key}"
         self.assertEqual(_x_author({"user": {"screen_name": "\u00dcn\u00efc\u00f6d\u00e9"}}), "")
@@ -301,7 +352,7 @@ class CollectNewsTests(unittest.TestCase):
                         "evidence": "Verified text", "full_text_available": False}
                 payload = {"id_str": key, "user": {"screen_name": "Selected"}, **fields}
                 fetch = MagicMock(return_value=json.dumps(payload).encode())
-                _hydrate_items([item], {}, fetch)
+                _hydrate_x_posts([item], {}, fetch)
                 fetch.assert_called_once()
                 self.assertEqual(item["urls"], expected_urls)
                 if outcome == "x_context_issue":
@@ -1537,7 +1588,7 @@ class CollectNewsTests(unittest.TestCase):
                   "sources": []}
         fake_result = {"schema_version": 1, "mode": "daily", "generated_at": "2026-09-25T12:00:00Z",
                        "window_hours": 24, "limit": 1, "topic": "", "items": [], "source_issues": [],
-                       "run_id": ""}
+                       "run_id": "", "selection": {"x_filtered": 2, "baseline_urls": ["private"]}}
         with tempfile.TemporaryDirectory() as directory:
             sources_path = Path(directory) / "sources.json"
             sources_path.write_text(_json.dumps(config))
@@ -1553,6 +1604,8 @@ class CollectNewsTests(unittest.TestCase):
             self.assertEqual(len(runs_lines), 1)
             run_record = _json.loads(runs_lines[0])
             self.assertEqual(run_record["returned"], 0)
+            self.assertEqual(run_record["selection"]["x_filtered"], 2)
+            self.assertNotIn("private", runs_lines[0])
 
     def test_runtime_run_id_is_used_and_cannot_overwrite_a_previous_collection(self):
         from collect_news import main

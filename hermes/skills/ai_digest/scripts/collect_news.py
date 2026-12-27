@@ -1075,7 +1075,8 @@ def _last30days_export(source, now, window, max_bytes):
     if source.get("subreddits"):
         cmd.append("--subreddits=" + ",".join(source["subreddits"]))
     with tempfile.TemporaryDirectory() as home, tempfile.TemporaryFile() as output:
-        env = {"HOME": home, "PATH": home, "LAST30DAYS_SKIP_KEYCHAIN": "1",
+        # A fresh HOME would otherwise download a Rust worker on every scheduled run.
+        env = {"HOME": home, "PATH": home, "LAST30DAYS_SKIP_KEYCHAIN": "1", "LAST30DAYS_ENGINE": "python",
                "LAST30DAYS_SCHEDULED_RUN": "1", "FROM_BROWSER": "off", "LANG": "C.UTF-8"}
         subprocess.run(cmd + ["--", source["query"]], cwd=home, env=env, stdin=subprocess.DEVNULL,
                        stdout=output, stderr=subprocess.DEVNULL, timeout=60, check=True)
@@ -1260,13 +1261,14 @@ def _importance(item: dict, now: datetime, window_hours: int) -> float:
 def _select_items(items: list[dict], limit: int, mode: str, now: datetime,  # noqa: S3776
                   window_hours: int, *, history: list[dict] | None = None, selection=None) -> list[dict]:
     from feedback import preference_bonus
+    from selection import select_daily, source_limit
 
     bonuses = {id(item): preference_bonus(item, history or []) for item in items}
     ranked = sorted(items, key=lambda item: (
         -(_importance(item, now, window_hours) + bonuses[id(item)]),
         item["title"]))
     selected, counts = [], {}
-    max_per_source = max(1, math.ceil(limit / 3))
+    max_per_source = source_limit(limit)
     reserve_exploration = bool(history) and limit > 1
     main_limit = limit - int(reserve_exploration)
     if mode == "weekly":
@@ -1297,11 +1299,10 @@ def _select_items(items: list[dict], limit: int, mode: str, now: datetime,  # no
                 counts[primary] = counts.get(primary, 0) + 1
                 break
     if mode == "daily" and selection is not None:
-        from selection import select_daily
         baseline = [item["url"] for item in selected]
         picked = set(baseline)
         ordered = selected + [item for item in ranked if item["url"] not in picked]
-        selected, method = select_daily(ordered, limit, history or [])
+        selected, method = select_daily(ordered, limit, history or [], diagnostics=selection)
         selection.update(method=method, baseline_urls=baseline,
                          primary=sum(bool(i.get("primary_source")) for i in selected))
     return selected
@@ -1347,12 +1348,22 @@ def _collect_sources(sources: list[dict], defaults: dict, now: datetime, fetch, 
     return raw, issues
 
 
-def _hydrate_items(selected: list[dict], defaults: dict, fetch) -> None:
-    for item in selected:
-        if item.get("evidence_kind") == "x_post":
-            _fetch_x_context(item, fetch, int(defaults.get("max_summary_chars", DEFAULT_SUMMARY_CHARS)))
-        _fetch_discussions(item, fetch)
-        _read_article(item, defaults, fetch)
+def _hydrate_x_posts(items: list[dict], defaults: dict, fetch) -> None:
+    """Bound reply lookups before ranking. Older posts must stand on their own."""
+    from selection import MAX_GROUP_CANDIDATES
+
+    posts = [item for item in items if item.get("evidence_kind") == "x_post"]
+    if not posts:
+        return
+    posts.sort(key=lambda item: item.get("published_at", ""), reverse=True)
+    for item in posts[MAX_GROUP_CANDIDATES:]:
+        item["x_context_issue"] = "X reply context lookup limit reached"
+    max_chars = int(defaults.get("max_summary_chars", DEFAULT_SUMMARY_CHARS))
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [pool.submit(_fetch_x_context, item, fetch, max_chars)
+                   for item in posts[:MAX_GROUP_CANDIDATES]]
+        for future in futures:
+            future.result()
 
 
 def _fetch_discussions(item: dict, fetch) -> None:
@@ -1483,14 +1494,18 @@ def collect(config: dict, *, now: datetime | None = None, fetch=None,  # noqa: S
     fresh = [item for item in merged
              if not any(_story_url(url) in sent_urls for url in item["urls"])
              and _duplicate_match(item, previously_sent) is None]
+    _hydrate_x_posts(fresh, defaults, requests)
     selection = {}
     selected = _select_items(fresh, limit, mode, now, defaults["window_hours"],
                              history=history, selection=selection)
     for account_id, counters in source_stats.items():
         counters["selected"] = sum(account_id in item["source_ids"] for item in selected)
     # Context links are citations, not additional stories selected for this issue.
-    selected_links = len({url for item in selected for url in item["urls"]})
-    _hydrate_items(selected, defaults, requests)
+    selected_links = len({url for item in selected for url in item["urls"]
+                          if url != item.get("x_reply_to", {}).get("url")})
+    for item in selected:
+        _fetch_discussions(item, requests)
+        _read_article(item, defaults, requests)
     request_report = {"candidate_links": candidate_links,
                       "selected_links": selected_links,
                       "requested_urls": len(requests.urls), "by_host": dict(sorted(requests.by_host.items()))}
@@ -1557,8 +1572,11 @@ def main(argv: list[str] | None = None) -> int:
         with output.open("x", encoding="utf-8") as stream:
             json.dump(result, stream, ensure_ascii=False, indent=2)
         exit_code = 0 if result["items"] else 3
+        selection = result.get("selection", {})
         with (args.state_dir / "runs.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(json.dumps({"ts": result["generated_at"], "run_id": run_id, "event": "collect",
+                                     "selection": {key: selection[key] for key in ("method", "fallback_reason", "x_filtered")
+                                                   if key in selection},
                                      "returned": len(result["items"]), "source_issues": result["source_issues"],
                                      "exit_code": exit_code, "duration_s": round(time.monotonic() - started, 2)}) + "\n")
         print(output)

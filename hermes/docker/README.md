@@ -4,7 +4,7 @@
 перед VPS-релизом. Он запускает Hermes, repository plugins, Dashboard и GitHub
 CLI в изолированном container. Telegram gateway запускается автоматически,
 только если заданы обе Telegram-переменные.
-Образ закреплён на Hermes 1.0.2. При сборке применяются те же патчи Python,
+Образ закреплён на Hermes 1.0.8. При сборке применяются те же патчи Python,
 что и на VPS. Docker использует штатный собранный frontend Dashboard из образа.
 
 Образы Prometheus, Grafana и node-exporter закреплены в
@@ -156,8 +156,8 @@ scripts) и `hermes/observability` (Prometheus/Grafana provisioning) — опи�
    node-exporter только для выдачи Hermes textfile metrics и не читает macOS.
    Порт Prometheus наружу не публикуется.
    При первом старте Grafana скачивает плагин `frser-sqlite-datasource`
-   (`GF_INSTALL_PLUGINS`, версия совпадает с `vps-defaults.yml`) с grafana.com;
-   без доступа в интернет SQLite-панели останутся пустыми.
+   с grafana.com до загрузки источников данных. Для установки нужен интернет.
+   Версия в `GF_PLUGINS_PREINSTALL_SYNC` совпадает с `vps-defaults.yml`.
 
 ## Проверка
 

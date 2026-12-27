@@ -632,7 +632,7 @@ class FallbackIntegrationTests(unittest.TestCase):
         ns = dict(time=time, ResponseCheckVerdict=SimpleNamespace,
                   FailoverReason=SimpleNamespace(incomplete_response='incomplete_response'),
                   recover_from_truncation=native_truncation,
-                  end_auth_episodes=mock.Mock(),
+                  end_auth_episodes=mock.Mock(), note_model_response=mock.Mock(),
                   stop_thinking_spinner=lambda *args: None,
                   _derive_finish_reason=lambda agent, response, messages: 'length',
                   _sync_failover_system_message=lambda agent, *args: agent.model)
@@ -679,6 +679,7 @@ class FallbackIntegrationTests(unittest.TestCase):
             return ns['check_api_response'](agent, **kwargs), retry
 
         result, retry = check('turn-1')
+        ns['note_model_response'].assert_called_once_with(agent)
         self.assertEqual(result.action, 'break')
         self.assertTrue(retry.restart_with_rebuilt_messages)
         self.assertEqual(result.active_system_prompt, 'second-backup')

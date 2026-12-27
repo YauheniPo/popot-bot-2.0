@@ -23,6 +23,70 @@ PAYLOAD = {"examples": [], "candidates": []}
 
 
 class SelectDailyTests(unittest.TestCase):
+    def test_x_announcements_and_practical_guides_survive_without_hype_and_thanks(self):
+        examples = [
+            "OpenAI announces a realtime speech model with streaming audio",
+            "Claude API prices cut in half for batch requests",
+            "How to build a coding agent with tool use in Python",
+            "Опубликовали результаты тестирования языковой модели",
+            "Thanks for the Codex release!",
+            "I love the new Claude release!",
+            "Looking forward to the next Codex release",
+        ]
+        rows = [dict(title=text, evidence=text, evidence_kind="x_post", primary_source="@example",
+                     url=f"https://x.com/example/status/{i}") for i, text in enumerate(examples)]
+        chosen, _ = select_daily(rows, 12, [])
+        self.assertEqual(chosen, rows[:4])
+
+    def test_primary_priority_cannot_flood_the_final_list_with_one_x_author(self):
+        posts = [dict(ROWS[i], primary_source="@engineer", evidence_kind="x_post",
+                      evidence=f"Codex added support for platform {i}") for i in range(4)]
+        other = dict(ROWS[4], title="New inference benchmark")
+        for ask in (MagicMock(side_effect=TimeoutError()), lambda data: [0, 1, 2, 3, 4]):
+            chosen, _ = select_daily(posts + [other], 6, [{"title": "Codex", "score": 3}], ask)
+            self.assertEqual(chosen, [posts[0], posts[1], other])
+
+    def test_offline_x_filter_keeps_worked_examples_and_substantive_replies(self):
+        examples = [
+            ("Asked Astra to select examples from the thread and make a video with music", ""),
+            ("Prompted Claude to generate a test suite from production traces", ""),
+            ("Doubled the throughput, down to 25 ms per request", "How is Codex inference doing?"),
+            ("Снизили задержку на 30 процентов", "Как ускорить инференс?"),
+            ("Merry Christmas!", "Codex released a new CLI"),
+            ("DM me for a free subscription to the new Claude release", ""),
+            ("50% faster", ""),
+            ("Thanks!", "What's new in Codex?"),
+        ]
+        rows = [dict(title=text, evidence=text, evidence_kind="x_post", primary_source="@example",
+                     url=f"https://x.com/example/status/{i}", x_reply_to={"text": parent})
+                for i, (text, parent) in enumerate(examples)]
+        chosen, _ = select_daily(rows, 12, [])
+        self.assertEqual(chosen, rows[:4])
+
+    def test_followed_author_needs_a_technical_update_in_every_selection_mode(self):
+        def post(text):
+            return dict(title=text, evidence=text, url=f"https://x.com/author/status/{len(text)}",
+                        primary_source="@author", evidence_kind="x_post")
+
+        updates = [post("Codex CLI now supports sandboxing on Linux"),
+                   post("Claude API costs dropped 30% for cached tokens"),
+                   post("Вышла новая версия модели Qwen с поддержкой вызова инструментов")]
+        noise = [post("Merry Christmas"), post("Megacooked a christmas dinner"),
+                 post("or so you say"), post("What would you like under your Christmas tree this year?"),
+                 post("Welcome back @OpenAI https://example.org/codex-release"),
+                 post("Reset lands before 1pm PST today."), post("AI is amazing!"),
+                 post("Join my giveaway to win a Codex subscription")]
+        history = [{"title": "Codex sandbox", "score": 3}]
+        for expected, ratings, ask in [
+                ("no_ratings", [], None),
+                ("fallback", history, MagicMock(side_effect=TimeoutError())),
+                ("fallback", history, lambda data: [999]),
+                ("semantic", history, lambda data: [c["id"] for c in data["candidates"]])]:
+            with self.subTest(method=expected):
+                chosen, method = select_daily(noise + updates, 10, ratings, ask)
+                self.assertEqual(method, expected)
+                self.assertEqual([i["title"] for i in chosen], [i["title"] for i in updates])
+
     def test_no_ratings_and_no_candidates_keep_local_order(self):
         rows = [{"title": str(i), "url": str(i), "evidence": "e"} for i in range(2)]
         self.assertEqual(
@@ -58,23 +122,30 @@ class SelectDailyTests(unittest.TestCase):
             self.assertEqual(status, "fallback")
             self.assertIn(ROWS[1], chosen)
 
-    def test_ranking_error_falls_back_silently(self):
-        for exc in (OSError("down"), TimeoutError("slow")):
+    def test_fallback_records_a_safe_cause_without_model_output(self):
+        import subprocess
+        for exc, reason in [(OSError("private"), "unavailable"), (TimeoutError("private"), "timeout"),
+                            (subprocess.TimeoutExpired("private", 1), "timeout"),
+                            (subprocess.CalledProcessError(1, "private"), "process_error"),
+                            (json.JSONDecodeError("private", "private", 0), "invalid_json"),
+                            (ValueError("private"), "invalid_response")]:
+            diagnostics = {}
             chosen, status = select_daily(
                 ROWS, 1, [{"title": "H", "evidence": "e", "score": 3}],
-                MagicMock(side_effect=exc))
+                MagicMock(side_effect=exc), diagnostics=diagnostics)
             self.assertEqual((chosen, status), ([ROWS[1]], "fallback"))
+            self.assertEqual(diagnostics["fallback_reason"], reason)
+            self.assertNotIn("private", json.dumps(diagnostics))
 
-    def test_fills_remaining_places_in_baseline_order(self):
+    def test_semantic_selection_never_backfills_rejected_candidates(self):
         pool = [dict(ROWS[i], primary_source=i % 2 == 0) for i in range(6)]
-        chosen, status = select_daily(pool, 4, [{"title": "H", "evidence": "e", "score": 3}],
-                                      lambda data: [5])
-        self.assertEqual(status, "semantic")
-        urls = [item["url"] for item in chosen]
-        self.assertEqual(urls[0], "https://example.org/5")
-        self.assertEqual(urls[1:],
-                         ["https://example.org/0", "https://example.org/1",
-                          "https://example.org/2"])
+        pool[0].update(evidence_kind="x_post", primary_source="@example", evidence="Codex added a Linux sandbox")
+        for ids in ([5], []):
+            with self.subTest(ids=ids):
+                chosen, status = select_daily(pool, 4, [{"title": "H", "score": 3}],
+                                              lambda data: ids)
+                self.assertEqual(status, "semantic")
+                self.assertEqual(chosen, [pool[i] for i in ids])
 
     def test_story_truncates_title_and_excerpt(self):
         from selection import _story

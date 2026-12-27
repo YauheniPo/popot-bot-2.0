@@ -582,6 +582,32 @@ class VerifyUpdateStateTests(unittest.TestCase):
         after = verify_update_state.create_snapshot(self.home, previous_snapshot=before)
         self.assertEqual(after["files"], before["files"])
 
+    def test_reserve_exclusion_follows_installed_runtime_and_preserves_old_inventory(self) -> None:
+        agent = self.home / "hermes-agent"
+        cli = agent / "hermes_cli"
+        cli.mkdir(parents=True)
+        (cli / "backup_staging.py").touch()
+        (cli / "backup.py").write_text("_EXCLUDED_ROOT_DIRS = LOCAL_RUNTIME_ROOT_DIRS | other\n"
+                                      "return is_proxy_token_path(parts) or is_profile_staging(parts)\n")
+        constants = agent / "hermes_constants.py"
+        constants.write_text('LOCAL_RUNTIME_ROOT_DIRS = frozenset({"node"})\n')
+        excluded = {".disk_reserve", "profiles/a/.disk_reserve"}
+        kept = {"skills/x/.disk_reserve", "profiles/a/skills/.disk_reserve", ".disk_reserve.bak"}
+        for name in excluded | kept:
+            path = self.home / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        before = verify_update_state.create_snapshot(self.home)
+        self.assertTrue((excluded | kept).issubset(before["files"]))
+        constants.unlink()
+        self.assertEqual(verify_update_state.create_snapshot(self.home)["files"], before["files"])
+        constants.write_text('DISK_RESERVE_NAME = ".disk_reserve"\n'
+                             'LOCAL_RUNTIME_ROOT_DIRS = frozenset({"node", DISK_RESERVE_NAME})\n')
+        current = verify_update_state.create_snapshot(self.home)
+        self.assertEqual(set(before["files"]) - set(current["files"]), excluded)
+        after = verify_update_state.create_snapshot(self.home, previous_snapshot=before)
+        self.assertEqual(after["files"], before["files"])
+
     def test_previous_inventory_paths_must_stay_inside_home(self) -> None:
         for escape in ("../outside.txt", "/etc/passwd"):
             with self.subTest(path=escape):
