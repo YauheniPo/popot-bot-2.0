@@ -396,6 +396,15 @@ class ClaudeReviewRunnerTests(unittest.TestCase):
         self.assertEqual(history[3]["tool_call_id"], "r2")
         self.assertNotIn("private reasoning", str(history) + str(pipe.send.call_args_list))
 
+    def test_sophea_ignores_text_and_finish_reason_from_alternative_choices(self):
+        event = {"choices": [
+            {"index": 0, "delta": {"content": "selected"}, "finish_reason": "stop"},
+            {"index": 1, "delta": {"content": "alternative"}, "finish_reason": "length"},
+        ]}
+        stream = io.BytesIO(b"data: " + json.dumps(event).encode() + b"\n\ndata: [DONE]\n\n")
+        result = runner._chat_stream_response(stream, mock.Mock())
+        self.assertEqual(result, {"content": [{"type": "text", "text": "selected"}], "stop_reason": "end_turn"})
+
     def test_sophea_final_round_keeps_evidence_as_plain_text(self):
         history = [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r1", "content": "evidence"}]}]
         payload = runner._review_payload("model:free", 512, history, True)
@@ -409,6 +418,7 @@ class ClaudeReviewRunnerTests(unittest.TestCase):
 
     def test_sophea_rejects_truncated_streams_invalid_calls_and_provider_errors(self):
         malformed = {"tool_calls": [{"index": 0, "id": "r1", "function": {"name": "Read", "arguments": "{"}}]}
+        payload = runner._review_payload("model:free", 512, [], False)
         for stream in (
             self.chat_stream([{"content": "{}"}], done=False),
             self.chat_stream([{"content": "{}"}], finish="length"),
@@ -424,8 +434,7 @@ class ClaudeReviewRunnerTests(unittest.TestCase):
             opener.open.return_value = stream
             with self.subTest(stream=stream), mock.patch.object(runner.urllib.request, "build_opener", return_value=opener):
                 with self.assertRaises(runner.ReviewFailure) as raised:
-                    runner.request_message(runner.SOPHEA_CHAT_URL, "key",
-                                           runner._review_payload("model:free", 512, [], False), 5)
+                    runner.request_message(runner.SOPHEA_CHAT_URL, "key", payload, 5)
                 self.assertNotIn("private", str(raised.exception))
 
     def test_stream_assembles_fragmented_tool_input_and_ignores_pings(self):
