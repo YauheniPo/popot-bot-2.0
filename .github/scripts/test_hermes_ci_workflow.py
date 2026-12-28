@@ -60,6 +60,13 @@ class HermesCiWorkflowTests(unittest.TestCase):
 
         self.assertGreaterEqual(job_timeout, 30)
 
+    def test_posix_install_does_not_require_the_galaxy_api(self) -> None:
+        requirements = yaml.safe_load((ROOT / "hermes/ansible/requirements.yml").read_text())
+        posix = next(c for c in requirements["collections"] if "ansible.posix" in c["name"])
+        self.assertEqual(posix.get("type"), "git")
+        self.assertEqual(posix["name"], "https://github.com/ansible-collections/ansible.posix.git")
+        self.assertRegex(posix["version"], r"^[0-9a-f]{40}$")
+
     def test_install_uses_only_required_apt_packages_without_recommends(self) -> None:
         steps = self.workflow["jobs"]["verify"]["steps"]
         install_step = next(step for step in steps if step.get("name") == "Install verification dependencies")

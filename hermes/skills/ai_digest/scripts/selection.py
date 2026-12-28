@@ -51,15 +51,16 @@ _REACTION = re.compile(
     r"^\s*(?:thanks|thank you|i love|looking forward to|can't wait|спасибо|жду)\b[^.!?\n]*[.!?]*\s*$", re.I)
 
 
-def _post_text(text):
-    return re.sub(r"https?://\S+|@\w+", " ", text, flags=re.I)
+def post_text(text):
+    # oEmbed may display the destination without a scheme, e.g. openai.com/releases.
+    return re.sub(r"https?://\S+|@\w+|\b[\w-]+\.[a-z]{2,}\b\S*", " ", text, flags=re.I)
 
 
 def _relevant_post(item):
     if item.get("evidence_kind") != "x_post":
         return True
-    text = _post_text(item.get("evidence") or "")
-    parent = _post_text(item.get("x_reply_to", {}).get("text", ""))
+    text = post_text(item.get("evidence") or "")
+    parent = post_text(item.get("x_reply_to", {}).get("text", ""))
     if _PROMOTION.search(text) or _REACTION.match(text):
         return False
     if not (_AI_TOPIC.search(text) or _AI_TOPIC.search(parent)):
@@ -115,12 +116,19 @@ def _failure_reason(error):
     return "invalid_response" if isinstance(error, ValueError) else "unavailable"
 
 
-def select_daily(ranked, limit, history, ask=None, *, diagnostics=None):
-    """ranked starts with the previous selector's list, then its remaining candidates."""
-    total = len(ranked)
-    ranked = [item for item in ranked if _relevant_post(item)]
+def relevant_candidates(items, diagnostics):
+    candidates = [item for item in items if _relevant_post(item)]
     if diagnostics is not None:
-        diagnostics["x_filtered"] = total - len(ranked)
+        diagnostics["x_filtered"] = len(items) - len(candidates)
+    return candidates
+
+
+def select_daily(ranked, limit, history, ask=None, *, diagnostics=None):
+    return rank_daily(relevant_candidates(ranked, diagnostics), limit, history, ask, diagnostics=diagnostics)
+
+
+def rank_daily(ranked, limit, history, ask=None, *, diagnostics=None):
+    """Rank eligible stories in baseline order, followed by the remaining candidates."""
     examples = []
     for score in (3, 1):
         rated = [r for r in history if r["score"] == score][:12]

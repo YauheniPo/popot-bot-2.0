@@ -188,6 +188,81 @@ class CollectNewsTests(unittest.TestCase):
         self.assertEqual(items[0]["primary_source"], "@thsottiaux")
         self.assertIn("Codex release notes", items[0]["evidence"])
 
+    def test_x_reaction_cannot_hide_a_matching_article_or_qualify_by_link_text(self):
+        key = (int(NOW.timestamp() * 1000) - 1288834974657) << 22
+        posts = {f"https://x.com/Selected/status/{key}": "I love the new Codex release!",
+                 f"https://x.com/Selected/status/{key - 1}": 'Welcome back <a href="https://t.co/x">openai.com/releases</a>'}
+        config = {"version": 1, "sources": [
+            {"id": "selected", "type": "searxng", "query": "coding", "x_account": "Selected"},
+            {"id": "feed", "type": "rss", "url": "https://feed.test/rss"}]}
+
+        def fetch(address, size):
+            query = parse_qs(urlsplit(address).query)
+            if "q" in query:
+                return json.dumps({"results": [{"url": url} for url in posts]}).encode()
+            if "url" in query:
+                return json.dumps({"author_url": "https://x.com/Selected",
+                                   "html": "<p>" + posts[query["url"][0]] + "</p>"}).encode()
+            if address == "https://feed.test/rss":
+                return b"""<rss><channel><item><title>Codex release</title><link>https://feed.test/story</link>
+                  <pubDate>Fri, 25 Sep 2026 11:00:00 GMT</pubDate><description>Release notes</description>
+                  </item></channel></rss>"""
+            raise TimeoutError
+
+        with patch("collect_news._public_url"), patch.dict("os.environ", AI_DIGEST_SEARCH_URL="https://search.test"):
+            result = collect(config, now=NOW, fetch=fetch)
+        self.assertEqual([item["url"] for item in result["items"]], ["https://feed.test/story"])
+        self.assertEqual(result["selection"]["x_filtered"], 2)
+        self.assertEqual(result["stats"], {"fetched": 3, "after_dedup": 3, "repeated_excluded": 0, "returned": 1})
+
+    def test_identical_x_replies_are_checked_against_their_own_parents(self):
+        from collect_news import _item
+        posts = []
+        replies = {}
+        for i, question in enumerate(["Does this game work?", "Does Codex work offline?", "Can I run Qwen?"]):
+            key = str(1720000000000000001 + i)
+            url = f"https://x.com/Selected/status/{key}"
+            post = _item("Yes, on Linux.", url, NOW, "Yes, on Linux.", "selected", NOW, 24, 200)
+            posts.append(dict(post, primary_source="@Selected", evidence_kind="x_post"))
+            replies[key] = {"id_str": key, "user": {"screen_name": "Selected"},
+                            "in_reply_to_status_id_str": str(i + 1),
+                            "parent": {"id_str": str(i + 1), "user": {"screen_name": "Reader"}, "text": question}}
+
+        def fetch(address, size):
+            return json.dumps(replies[parse_qs(urlsplit(address).query)["id"][0]]).encode()
+
+        with patch("collect_news._collect_sources", return_value=([*posts, dict(posts[1])], [])):
+            result = collect({"version": 1, "sources": []}, now=NOW, fetch=fetch, limit=6)
+        self.assertEqual(result["request_report"]["by_host"]["cdn.syndication.twimg.com"]["ok"], 3)
+        self.assertEqual([item["urls"] for item in result["items"]],
+                         [[post["url"], f"https://x.com/Reader/status/{i}"] for i, post in enumerate(posts[1:], 2)])
+
+    def test_repeated_x_post_never_uses_the_reply_lookup_budget(self):
+        url = "https://x.com/Selected/status/1720000000000000001"
+        post = {"url": url, "urls": [url], "evidence_kind": "x_post", "title": "Codex release"}
+        fetch = MagicMock()
+        with patch("collect_news._collect_sources", return_value=([post], [])):
+            result = collect({"version": 1, "sources": []}, now=NOW, fetch=fetch,
+                             seen_items=[{"url": url.lower(), "title": post["title"]}])
+        fetch.assert_not_called()
+        self.assertEqual(result["items"], [])
+        self.assertEqual(result["stats"]["repeated_excluded"], 1)
+        self.assertEqual(result["selection"]["x_filtered"], 0)
+
+    def test_x_candidates_keep_the_repeat_check_for_merged_articles(self):
+        from collect_news import _item
+        url = "https://news.test/new"
+        article = _item("Codex release", url, NOW, "Details", "feed", NOW, 24, 200)
+        mirror = _item("Codex release", "https://mirror.test/new", NOW, "Details", "mirror", NOW, 24, 200)
+        post = _item("Hello", "https://x.com/Selected/status/1720000000000000001", NOW,
+                     "Hello", "selected", NOW, 24, 200)
+        post.update(primary_source="@Selected", evidence_kind="x_post")
+        with patch("collect_news._collect_sources", return_value=([post, article, mirror], [])):
+            result = collect({"version": 1, "sources": []}, now=NOW, fetch=MagicMock(side_effect=TimeoutError),
+                             seen_items=[{"url": url, "title": "Original headline"}])
+        self.assertEqual(result["items"], [])
+        self.assertEqual(result["stats"]["repeated_excluded"], 1)
+
     def test_selected_x_reply_keeps_its_author_and_cites_the_parent(self):
         from feedback import _card_text
         key = str((int(NOW.timestamp() * 1000) - 1288834974657) << 22)

@@ -559,6 +559,9 @@ ansible-galaxy collection install --requirements-file hermes/ansible/requirement
 
 `requirements-dev.txt` задаёт зависимости проверок, включая FastAPI. Python и
 библиотеки работающего Hermes на VPS управляются upstream PM отдельно.
+Для установки `ansible.posix` на контроллере нужен Git и HTTPS-доступ к GitHub.
+В `hermes/ansible/requirements.yml` закреплён коммит официального репозитория
+коллекции. Установка не требует доступности API Ansible Galaxy.
 
 Единая локальная проверка перед передачей изменений:
 

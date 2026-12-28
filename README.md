@@ -792,9 +792,10 @@ comments. A separate GitHub Actions job authenticates with OIDC on pushes to
 GitHub artifacts. [Codecov dashboard](https://app.codecov.io/github/YauheniPo/popot-bot-2.0)
 
 Before Hermes coverage tests, the workflow installs Ansible collections from
-`hermes/ansible/requirements.yml`, including `ansible.posix` for the real
-synchronization tests. Installation gets up to three attempts; failure stops
-the job before tests and scanning.
+`hermes/ansible/requirements.yml`. Both Hermes CI and Sonar fetch `ansible.posix`
+from its upstream GitHub repository at a pinned commit so a Galaxy API outage
+doesn't block the synchronization tests. If installation fails three times,
+the job stops before tests and scanning.
 
 Sonar checks only new-code conditions in pull requests; both new-code and overall
 conditions apply on `main`. Thus the 75% overall threshold is not a pre-merge PR

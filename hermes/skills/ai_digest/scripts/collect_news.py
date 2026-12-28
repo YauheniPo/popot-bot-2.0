@@ -1197,23 +1197,31 @@ def _topic_words(topic: str) -> set[str]:
     return set(re.findall(r"[\w-]{2,}", topic.lower()))
 
 
-def _deduplicate(items: list[dict]) -> list[dict]:
-    merged = []
+def _deduplicate(items: list[dict], *, defer_x_titles: bool = False) -> list[dict]:
+    by_url = {}
+    by_title = []
     for item in items:
-        match = _duplicate_match(item, merged)
+        check_title = not defer_x_titles or item.get("evidence_kind") != "x_post"
+        match = by_url.get(item["url"])
+        if match is None and check_title:
+            match = _duplicate_match(item, by_title)
         if match is None:
-            merged.append(item)
+            by_url[item["url"]] = item
+            if check_title:
+                by_title.append(item)
             continue
         _merge_duplicate(match, item)
-    return merged
+    return list(by_url.values())
 
 
 def _duplicate_match(item: dict, merged: list[dict]) -> dict | None:
     words = _title_words(item["title"])
     for existing in merged:
+        if item.get("x_reply_to", {}).get("url") != existing.get("x_reply_to", {}).get("url"):
+            continue
         existing_words = _title_words(existing["title"])
         union = words | existing_words
-        if existing["url"] == item["url"] or (union and len(words & existing_words) / len(union) >= 0.6):
+        if union and len(words & existing_words) / len(union) >= 0.6:
             return existing
     return None
 
@@ -1261,7 +1269,7 @@ def _importance(item: dict, now: datetime, window_hours: int) -> float:
 def _select_items(items: list[dict], limit: int, mode: str, now: datetime,  # noqa: S3776
                   window_hours: int, *, history: list[dict] | None = None, selection=None) -> list[dict]:
     from feedback import preference_bonus
-    from selection import select_daily, source_limit
+    from selection import rank_daily, source_limit
 
     bonuses = {id(item): preference_bonus(item, history or []) for item in items}
     ranked = sorted(items, key=lambda item: (
@@ -1302,7 +1310,7 @@ def _select_items(items: list[dict], limit: int, mode: str, now: datetime,  # no
         baseline = [item["url"] for item in selected]
         picked = set(baseline)
         ordered = selected + [item for item in ranked if item["url"] not in picked]
-        selected, method = select_daily(ordered, limit, history or [], diagnostics=selection)
+        selected, method = rank_daily(ordered, limit, history or [], diagnostics=selection)
         selection.update(method=method, baseline_urls=baseline,
                          primary=sum(bool(i.get("primary_source")) for i in selected))
     return selected
@@ -1484,18 +1492,24 @@ def collect(config: dict, *, now: datetime | None = None, fetch=None,  # noqa: S
     if topic:
         words = _topic_words(topic)
         raw = [item for item in raw if words & _topic_words(item["title"] + " " + item["evidence"])]
-    # A roundup may link to the same event. Preserve the original publisher's
-    # URL and evidence regardless of which concurrent fetch finished first.
+    # Check X posts independently before similar titles can hide another
+    # author's reply or an article from a different source.
     if mode == "daily":
         raw.sort(key=lambda item: (not bool(item.get("primary_source")), item["url"]))
-    merged = _deduplicate(raw)
+    defer_x_titles = mode == "daily" and any(item.get("evidence_kind") == "x_post" for item in raw)
+    merged = _deduplicate(raw, defer_x_titles=defer_x_titles)
     previously_sent = seen_items or []
     sent_urls = {_story_url(item["url"]) for item in previously_sent}
     fresh = [item for item in merged
              if not any(_story_url(url) in sent_urls for url in item["urls"])
              and _duplicate_match(item, previously_sent) is None]
     _hydrate_x_posts(fresh, defaults, requests)
-    selection = {}
+    repeated = len(merged) - len(fresh)
+    selection = {"x_filtered": 0} if mode == "daily" else {}
+    if defer_x_titles:
+        from selection import relevant_candidates
+
+        fresh = _deduplicate(relevant_candidates(fresh, selection))
     selected = _select_items(fresh, limit, mode, now, defaults["window_hours"],
                              history=history, selection=selection)
     for account_id, counters in source_stats.items():
@@ -1515,8 +1529,8 @@ def collect(config: dict, *, now: datetime | None = None, fetch=None,  # noqa: S
             "items": selected, "source_stats": source_stats, "selection": selection,
             "request_report": request_report,
             "source_issues": sorted(issues, key=lambda issue: issue["id"]),
-            "stats": {"fetched": in_window, "after_dedup": len(merged),
-                      "repeated_excluded": len(merged) - len(fresh), "returned": len(selected)}}
+            "stats": {"fetched": in_window, "after_dedup": len(fresh) + repeated + selection.get("x_filtered", 0),
+                      "repeated_excluded": repeated, "returned": len(selected)}}
 
 
 def main(argv: list[str] | None = None) -> int:

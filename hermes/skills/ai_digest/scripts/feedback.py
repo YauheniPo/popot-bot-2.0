@@ -237,8 +237,10 @@ class FeedbackStore:
 
 
 def _topic_terms(item: dict) -> set[str]:
+    from selection import post_text
+
     text = " ".join((item["title"], item.get("evidence", ""), item.get("x_reply_to", {}).get("text", "")))
-    return set(_WORDS.findall(re.sub(r"https?://\S+|@\w+", " ", text.lower())))
+    return set(_WORDS.findall(post_text(text).lower()))
 
 
 def preference_bonus(item: dict, history: list[dict]) -> float:
@@ -648,7 +650,7 @@ def compare_run(raw_path: Path, state_dir: Path, owner: str) -> dict:
         raise ValueError("no votes by this owner for the archived run")
     baseline = raw.get("selection", {}).get("baseline_urls", [i["url"] for i in stories])
     # Historical raw files contain the published set only. Unshown items have no labels.
-    proposed, method = select_daily(stories, len(stories), [dict(row) for row in history])
+    proposed, method = select_daily(stories, raw.get("limit", len(stories)), [dict(row) for row in history])
     def order_quality(urls):
         scores = [votes[url] for url in urls if url in votes]
         pairs = [a > b for index, a in enumerate(scores) for b in scores[index + 1:]
