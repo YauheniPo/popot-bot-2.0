@@ -15,6 +15,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).parent))
 import ai_review_preflight
+import observable_review
 
 
 class ManualReviewInstructionsTest(unittest.TestCase):
@@ -252,9 +253,12 @@ class OllamaReviewTest(unittest.TestCase):
         workflow = yaml.safe_load((root / '.github/workflows/pr-ai-review.yml').read_text())
         observable = workflow['jobs']['observable-claude-review']['env']
         models = set()
-        for env, prefix in ((workflow['env'], 'DIRECT'), (workflow['env'], 'CLAUDE'), (observable, 'CLAUDE')):
-            self.assertEqual(env[f'{prefix}_REVIEW_PROVIDER'].split("'")[1], 'openrouter')
-            fallback = 'nous' if prefix == 'DIRECT' else 'openrouter'
+        for env, prefix, primary, fallback in (
+            (workflow['env'], 'DIRECT', 'openrouter', 'nous'),
+            (workflow['env'], 'CLAUDE', 'openrouter', 'openrouter'),
+            (observable, 'CLAUDE', 'sophea', 'openrouter'),
+        ):
+            self.assertEqual(env[f'{prefix}_REVIEW_PROVIDER'].split("'")[1], primary)
             self.assertEqual(env[f'{prefix}_REVIEW_FALLBACK_PROVIDER'].split("'")[1], fallback)
             for field in ('MODEL', 'FALLBACK_MODEL'):
                 model = env[f'{prefix}_REVIEW_{field}'].split("'")[1]
@@ -356,8 +360,15 @@ class OllamaReviewTest(unittest.TestCase):
         primary_model = env['CLAUDE_REVIEW_MODEL'].split("'")[1]
         fallback_model = env['CLAUDE_REVIEW_FALLBACK_MODEL'].split("'")[1]
         self.assertNotEqual((primary, primary_model), (fallback, fallback_model))
-        self.assertIn(primary, ai_review_preflight.MESSAGES_BASE_URLS)
         self.assertIn(fallback, ai_review_preflight.MESSAGES_BASE_URLS)
+        with mock.patch.dict(os.environ, {
+            'CLAUDE_REVIEW_PROVIDER': primary, 'CLAUDE_REVIEW_MODEL': primary_model,
+            'CLAUDE_REVIEW_FALLBACK_PROVIDER': fallback, 'CLAUDE_REVIEW_FALLBACK_MODEL': fallback_model,
+            'SOPHEA_API_KEY': 'primary-key', 'OPENROUTER_API_KEY': 'fallback-key',
+        }, clear=True):
+            routes = observable_review.routes()
+        self.assertEqual([route.get('error') for route in routes], [None, None])
+        self.assertEqual([route['key'] for route in routes], ['primary-key', 'fallback-key'])
         self.assertEqual(env['CLAUDE_REVIEW_BASE_URL'], "${{ vars.OBSERVABLE_REVIEW_BASE_URL || '' }}")
 
     def test_stream_watchdog_timeout_keeps_bounded_preflight_retry(self):

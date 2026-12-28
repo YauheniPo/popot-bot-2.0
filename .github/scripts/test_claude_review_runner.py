@@ -357,6 +357,77 @@ class ClaudeReviewRunnerTests(unittest.TestCase):
                 runner.request_message("https://example.test", "secret-key", {}, 5)
             self.assertNotIn(error_body.decode(), str(raised.exception))
 
+    @staticmethod
+    def chat_stream(deltas, finish="stop", done=True):
+        events = [{"choices": [{"index": 0, "delta": delta}]} for delta in deltas]
+        events.append({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
+        data = b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events)
+        stream = io.BytesIO(data + (b"data: [DONE]\n\n" if done else b""))
+        stream.headers = {"Content-Type": "text/event-stream"}
+        return stream
+
+    def test_sophea_stream_round_trip_reads_diff_and_validates_json(self):
+        first = self.chat_stream([
+            {"reasoning_content": "private reasoning"},
+            {"tool_calls": [{"index": 0, "id": "r1", "function": {"name": "Read", "arguments": '{"path":'}}]},
+            {"tool_calls": [{"index": 1, "id": "r2", "function": {"name": "Glob", "arguments": '{"pattern":"*.py"}'}}]},
+            {"tool_calls": [{"index": 0, "function": {"arguments": json.dumps(runner.REVIEW_DIFF_PATH) + "}"}}]},
+        ], "tool_calls")
+        final = '{"summary":"Checked diff","findings":[],"thread_verdicts":[]}'
+        second = self.chat_stream([{"content": final[:5]}, {"content": final[5:]}])
+        opener, pipe = mock.Mock(), mock.Mock()
+        opener.open.side_effect = [first, second]
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(runner.signal, "signal"), \
+                mock.patch.object(runner.urllib.request, "build_opener", return_value=opener):
+            root = Path(directory).resolve()
+            (root / runner.REVIEW_DIFF_PATH).write_text("+new\n")
+            runner._worker(pipe, runner.SOPHEA_CHAT_URL, "key", "model:free",
+                           "Review diff", root, {runner.REVIEW_DIFF_PATH}, 5, 10)
+        self.assertEqual(pipe.send.call_args.args[0], ("result", final, 2))
+        request, follow_up = [call.args[0] for call in opener.open.call_args_list]
+        self.assertFalse(request.has_header("Anthropic-version"))
+        body = json.loads(request.data)
+        self.assertTrue(body["stream"])
+        self.assertNotIn("thinking", body)
+        self.assertEqual(body["tools"][0]["function"]["parameters"], runner.TOOLS[0]["input_schema"])
+        history = json.loads(follow_up.data)["messages"]
+        self.assertEqual([call["id"] for call in history[1]["tool_calls"]], ["r1", "r2"])
+        self.assertEqual(history[2], {"role": "tool", "tool_call_id": "r1", "content": "1: +new\n"})
+        self.assertEqual(history[3]["tool_call_id"], "r2")
+        self.assertNotIn("private reasoning", str(history) + str(pipe.send.call_args_list))
+
+    def test_sophea_final_round_keeps_evidence_as_plain_text(self):
+        history = [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r1", "content": "evidence"}]}]
+        payload = runner._review_payload("model:free", 512, history, True)
+        opener = mock.Mock()
+        opener.open.return_value = self.chat_stream([{"content": "final"}])
+        with mock.patch.object(runner.urllib.request, "build_opener", return_value=opener):
+            runner.request_message(runner.SOPHEA_CHAT_URL, "key", payload, 5)
+        sent = json.loads(opener.open.call_args.args[0].data)
+        self.assertNotIn("tools", sent)
+        self.assertIn("evidence", sent["messages"][0]["content"])
+
+    def test_sophea_rejects_truncated_streams_invalid_calls_and_provider_errors(self):
+        malformed = {"tool_calls": [{"index": 0, "id": "r1", "function": {"name": "Read", "arguments": "{"}}]}
+        for stream in (
+            self.chat_stream([{"content": "{}"}], done=False),
+            self.chat_stream([{"content": "{}"}], finish="length"),
+            self.chat_stream([malformed], finish="tool_calls"),
+            self.chat_stream([{"tool_calls": [{"index": 0, "function": {"name": "Read", "arguments": "{}"}}]}],
+                             finish="tool_calls"),
+            self.chat_stream([malformed], finish="stop"),
+            self.chat_stream([], finish="tool_calls"),
+            io.BytesIO(b'data: {"error":"private error"}\n\n'),
+        ):
+            stream.headers = {"Content-Type": "text/event-stream"}
+            opener = mock.Mock()
+            opener.open.return_value = stream
+            with self.subTest(stream=stream), mock.patch.object(runner.urllib.request, "build_opener", return_value=opener):
+                with self.assertRaises(runner.ReviewFailure) as raised:
+                    runner.request_message(runner.SOPHEA_CHAT_URL, "key",
+                                           runner._review_payload("model:free", 512, [], False), 5)
+                self.assertNotIn("private", str(raised.exception))
+
     def test_stream_assembles_fragmented_tool_input_and_ignores_pings(self):
         events = [
             {"type":"message_start", "message":{"content":[], "role":"assistant"}},

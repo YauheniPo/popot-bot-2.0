@@ -103,6 +103,16 @@ def completion_payload(body: dict[str, object], provider: str = "ollama-cloud") 
     return payload
 
 
+def _provider_name(selected: str) -> str:
+    provider = selected.strip().lower()
+    return {
+        "ollama": "ollama-cloud", "ollama_cloud": "ollama-cloud",
+        "open-router": "openrouter",
+        "nvidia-ai": "nvidia", "nvidia-nim": "nvidia",
+        "nous-portal": "nous", "nous-api": "nous",
+    }.get(provider, provider)
+
+
 def provider_config(provider_name: str | None = None) -> tuple[str, str, str]:
     """Return provider, API key and chat endpoint for a configured route.
 
@@ -118,14 +128,14 @@ def provider_config(provider_name: str | None = None) -> tuple[str, str, str]:
             "DIRECT_REVIEW_PROVIDER (or REVIEW_PROVIDER) must be explicitly set "
             "to ollama-cloud, openrouter, nvidia, or nous"
         )
-    provider = selected.strip().lower()
-    if provider in {"ollama", "ollama_cloud", "ollama-cloud"}:
+    provider = _provider_name(selected)
+    if provider == "ollama-cloud":
         return "ollama-cloud", os.environ.get("OLLAMA_API_KEY", "").strip(), CHAT_COMPLETIONS_URL
-    if provider in {"openrouter", "open-router"}:
+    if provider == "openrouter":
         return "openrouter", os.environ.get("OPENROUTER_API_KEY", "").strip(), OPENROUTER_CHAT_COMPLETIONS_URL
-    if provider in {"nvidia", "nvidia-ai", "nvidia-nim"}:
+    if provider == "nvidia":
         return "nvidia", os.environ.get("NVIDIA_API_KEY", "").strip(), NVIDIA_CHAT_COMPLETIONS_URL
-    if provider in {"nous", "nous-portal", "nous-api"}:
+    if provider == "nous":
         return "nous", os.environ.get("NOUS_API_KEY", "").strip(), NOUS_CHAT_COMPLETIONS_URL
     raise RuntimeError("REVIEW_PROVIDER must be ollama-cloud, openrouter, nvidia, or nous")
 
@@ -146,7 +156,8 @@ def configured_fallback_provider(primary_provider: str) -> str:
 def anthropic_base_url(provider: str) -> str:
     """Normalize operator input for both the probe and Claude's SDK routes."""
     primary = os.environ.get("CLAUDE_REVIEW_PROVIDER") or os.environ.get("DIRECT_REVIEW_PROVIDER") or provider
-    primary = provider_config(primary)[0]
+    # An Observable Chat Completions primary has no Messages credentials to resolve.
+    primary = _provider_name(primary)
     # A primary gateway override must never receive a different provider's key.
     base_url = os.environ.get("CLAUDE_REVIEW_BASE_URL", "").strip().rstrip("/") if provider == primary else ""
     base_url = base_url or MESSAGES_BASE_URLS.get(provider, "")

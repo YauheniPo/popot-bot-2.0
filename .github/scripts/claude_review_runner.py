@@ -1,4 +1,4 @@
-"""Observable Messages API tool loop. Linux/macOS CI; no model-executed shell."""
+"""Observable review tool loop. Linux/macOS CI; no model-executed shell."""
 from __future__ import annotations
 
 import fnmatch
@@ -16,7 +16,7 @@ import urllib.error
 import urllib.request
 
 from pr_review_context import _json_response_text
-from review_execution import safe_label
+from review_execution import SOPHEA_CHAT_URL, safe_label
 
 MAX_TOOL_BYTES = 48_000
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -226,7 +226,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ReviewFailure("provider_redirect_rejected")
 
 
-def _stream_events(response):
+def _stream_data(response):
     size = 0
     for raw in iter(lambda: response.readline(MAX_RESPONSE_BYTES + 1), b""):
         size += len(raw)
@@ -234,7 +234,7 @@ def _stream_events(response):
             raise ReviewFailure("provider_response_limit")
         if not raw.startswith(b"data:"):
             continue
-        yield json.loads(raw[5:].strip())
+        yield raw[5:].strip()
 
 
 def _apply_delta(event, blocks, tool_json):
@@ -270,7 +270,8 @@ def _stream_response(response, emit) -> dict:
     result: dict = {"content": []}
     blocks: dict[int, dict] = {}
     tool_json: dict[int, str] = {}
-    for event in _stream_events(response):
+    for raw in _stream_data(response):
+        event = json.loads(raw)
         if event.get("type") == "message_stop":
             for index, encoded in tool_json.items():
                 blocks[index]["input"] = json.loads(encoded)
@@ -280,13 +281,96 @@ def _stream_response(response, emit) -> dict:
     raise ReviewFailure("provider_stream_incomplete")
 
 
+def _chat_messages(messages):
+    """Translate the runner's history, keeping tool outputs in the tool role."""
+    for message in messages:
+        content = message["content"]
+        if isinstance(content, str):
+            yield message
+            continue
+        if content and content[0]["type"] == "tool_result":
+            for block in content:
+                yield {"role": "tool", "tool_call_id": block["tool_use_id"], "content": block["content"]}
+            continue
+        text = "\n".join(b["text"] for b in content if b["type"] == "text")
+        calls = [{"id": b["id"], "type": "function",
+                  "function": {"name": b["name"], "arguments": json.dumps(b["input"])}}
+                 for b in content if b["type"] == "tool_use"]
+        item = {"role": message["role"], "content": text or None}
+        if calls:
+            item["tool_calls"] = calls
+        yield item
+
+
+def _chat_payload(payload):
+    # Sophea's free model supports tools but rejects thinking controls.
+    body = {key: payload[key] for key in ("model", "max_tokens", "temperature")}
+    body["messages"] = list(_chat_messages(payload["messages"]))
+    if "tools" in payload:
+        body["tools"] = [{"type": "function", "function": {
+            "name": tool["name"], "description": tool["description"], "parameters": tool["input_schema"],
+        }} for tool in payload["tools"]]
+    return body
+
+
+def _chat_delta(delta, text, calls, emit):
+    if delta.get("reasoning_content"):
+        emit("provider_reasoning_delta")
+    if delta.get("content"):
+        text.append(delta["content"])
+        emit("provider_content_delta")
+    for fragment in delta.get("tool_calls") or []:
+        call = calls.setdefault(fragment["index"], {"id": "", "name": "", "arguments": ""})
+        function = fragment["function"]
+        call["id"] += fragment.get("id") or ""
+        call["name"] += function.get("name") or ""
+        call["arguments"] += function.get("arguments") or ""
+        emit("provider_content_delta")
+
+
+def _chat_result(text, calls, finish):
+    if finish != ("tool_calls" if calls else "stop"):
+        raise ReviewFailure("provider_incomplete_result")
+    content = [{"type": "text", "text": "".join(text)}] if text else []
+    for index in sorted(calls):
+        call = calls[index]
+        arguments = json.loads(call["arguments"])
+        if not call["id"] or not call["name"] or not isinstance(arguments, dict):
+            raise ReviewFailure("invalid_tool_response")
+        content.append({"type": "tool_use", "id": call["id"], "name": call["name"], "input": arguments})
+    return {"content": content, "stop_reason": "tool_use" if calls else "end_turn"}
+
+
+def _chat_stream_response(response, emit):
+    text, calls, finish = [], {}, None
+    for raw in _stream_data(response):
+        if raw == b"[DONE]":
+            return _chat_result(text, calls, finish)
+        event = json.loads(raw)
+        if "error" in event:
+            raise ReviewFailure("provider_stream_error")
+        for choice in event["choices"]:
+            if choice.get("index", 0) != 0:
+                continue
+            _chat_delta(choice.get("delta", {}), text, calls, emit)
+            finish = choice.get("finish_reason") or finish
+    raise ReviewFailure("provider_stream_incomplete")
+
+
 def request_message(endpoint: str, api_key: str, payload: dict, timeout: float, emit=lambda _: None) -> dict:
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    chat = endpoint == SOPHEA_CHAT_URL
+    if chat:
+        payload = _chat_payload(payload)
+    else:
+        headers["anthropic-version"] = "2023-06-01"
     request = urllib.request.Request(endpoint, data=json.dumps({**payload, "stream": True}).encode(),
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
-                 "anthropic-version": "2023-06-01"}, method="POST")
+                                     headers=headers, method="POST")
     try:
         with urllib.request.build_opener(NoRedirect).open(request, timeout=timeout) as response:
-            if "text/event-stream" in response.headers.get("Content-Type", ""):
+            if chat:
+                result = _chat_stream_response(response, emit)
+            elif "text/event-stream" in response.headers.get("Content-Type", ""):
                 result = _stream_response(response, emit)
             else:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
@@ -300,7 +384,7 @@ def request_message(endpoint: str, api_key: str, payload: dict, timeout: float, 
         raise failure from None
     except OSError:
         raise ReviewFailure("provider_connection_error") from None
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, AttributeError):
         raise ReviewFailure("provider_invalid_response") from None
     if not isinstance(result, dict):
         raise ReviewFailure("provider_invalid_response")

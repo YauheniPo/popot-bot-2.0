@@ -995,11 +995,11 @@ jobs:
     env:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      # Observable selects its own models. Both defaults share OpenRouter's free quota.
-      CLAUDE_REVIEW_PROVIDER: ${{ vars.OBSERVABLE_REVIEW_PROVIDER || 'openrouter' }}
-      CLAUDE_REVIEW_MODEL: ${{ vars.OBSERVABLE_REVIEW_MODEL || 'nvidia/nemotron-3-ultra-550b-a55b:free' }}
+      # Observable's fallback uses a separate free quota.
+      CLAUDE_REVIEW_PROVIDER: ${{ vars.OBSERVABLE_REVIEW_PROVIDER || 'sophea' }}
+      CLAUDE_REVIEW_MODEL: ${{ vars.OBSERVABLE_REVIEW_MODEL || 'qwen4-35b-a3b:free' }}
       CLAUDE_REVIEW_FALLBACK_PROVIDER: ${{ vars.OBSERVABLE_REVIEW_FALLBACK_PROVIDER || 'openrouter' }}
-      CLAUDE_REVIEW_FALLBACK_MODEL: ${{ vars.OBSERVABLE_REVIEW_FALLBACK_MODEL || 'google/gemma-4-31b-it:free' }}
+      CLAUDE_REVIEW_FALLBACK_MODEL: ${{ vars.OBSERVABLE_REVIEW_FALLBACK_MODEL || 'particle-ai/particle-1:free' }}
       # A different provider must never inherit Claude Code's custom gateway.
       CLAUDE_REVIEW_BASE_URL: ${{ vars.OBSERVABLE_REVIEW_BASE_URL || '' }}
       OBSERVABLE_REVIEW_MAX_TURNS: ${{ vars.OBSERVABLE_REVIEW_MAX_TURNS || '16' }}
@@ -1037,6 +1037,7 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           NOUS_API_KEY: ${{ secrets.NOUS_API_KEY }}
+          SOPHEA_API_KEY: ${{ secrets.SOPHEA_API_KEY }}
           PYTHONUNBUFFERED: '1'
         # No GitHub token is exposed to the model/tool execution step.
         run: python3 .github/scripts/observable_review.py run --report "${RUNNER_TEMP}/observable-review-report.json"
