@@ -248,14 +248,14 @@ class OllamaReviewTest(unittest.TestCase):
                 self.assertEqual(approved_probe['env'][setting], automatic['env'][setting])
                 self.assertEqual(manual_inputs[parameter]['default'], defaults[setting])
 
-    def test_three_distinct_free_reviewers_and_matching_azure_defaults(self):
+    def test_free_review_routes_and_matching_azure_defaults(self):
         root = Path(__file__).resolve().parents[2]
         workflow = yaml.safe_load((root / '.github/workflows/pr-ai-review.yml').read_text())
         observable = workflow['jobs']['observable-claude-review']['env']
         models = set()
         for env, prefix, primary, fallback in (
             (workflow['env'], 'DIRECT', 'openrouter', 'nous'),
-            (workflow['env'], 'CLAUDE', 'openrouter', 'openrouter'),
+            (workflow['env'], 'CLAUDE', 'sophea', 'openrouter'),
             (observable, 'CLAUDE', 'sophea', 'openrouter'),
         ):
             self.assertEqual(env[f'{prefix}_REVIEW_PROVIDER'].split("'")[1], primary)
@@ -263,7 +263,10 @@ class OllamaReviewTest(unittest.TestCase):
             for field in ('MODEL', 'FALLBACK_MODEL'):
                 model = env[f'{prefix}_REVIEW_{field}'].split("'")[1]
                 self.assertTrue(model.endswith(':free'), model)
-                self.assertNotIn(model, models)
+                if env is observable and field == 'MODEL':
+                    self.assertEqual(model, workflow['env']['CLAUDE_REVIEW_MODEL'].split("'")[1])
+                else:
+                    self.assertNotIn(model, models)
                 models.add(model)
         azure = yaml.safe_load((root / 'azure-ci/azure-ai-code-review.yml').read_text())
         parameters = {param['name']: param['default'] for param in azure['parameters']}
@@ -611,10 +614,11 @@ class OllamaReviewTest(unittest.TestCase):
 
         def respond(request, **_kwargs):
             body = json.loads(request.data)
-            if request.full_url == ai_review_preflight.messages_url('nous'):
-                raise urllib.error.HTTPError(request.full_url, 400, 'bad request', {}, io.BytesIO(b'{}'))
             if body['model'] == primary:
+                self.assertEqual(request.full_url, "http://127.0.0.1:23456/v1/messages")
+                self.assertNotIn("tool_choice", body)
                 raise urllib.error.HTTPError(request.full_url, 429, 'limited', {}, io.BytesIO(b'{}'))
+            self.assertEqual(request.full_url, ai_review_preflight.messages_url(backup_provider))
             self.assertEqual(body['model'], fallback)
             if body.get('tools'):
                 return self.response({'content': [{'type': 'tool_use', 'name': 'review_model_preflight',
@@ -622,14 +626,15 @@ class OllamaReviewTest(unittest.TestCase):
             return self.response({'content': [{'type': 'text', 'text':
                 '{"summary":"Ready","findings":[],"thread_verdicts":[]}'}]})
 
-        with mock.patch.dict(os.environ, {}, clear=True), \
+        with mock.patch.dict(os.environ, {"SOPHEA_LOCAL_PORT": "23456"}, clear=True), \
                 mock.patch.object(ai_review_preflight.urllib.request, 'urlopen', side_effect=respond) as request, \
                 mock.patch.object(ai_review_preflight.time, 'sleep') as sleep:
             ready = ai_review_preflight.probe_models('key', 'claude', provider, primary, fallback,
                                                       fallback_provider=backup_provider)
         self.assertEqual(ready, (False, True))
         self.assertEqual(request.call_count, 4)
-        sleep.assert_called_once_with(ai_review_preflight.OPENROUTER_RATE_LIMIT_RETRY_SECONDS)
+        sleep.assert_called_once()
+        self.assertGreater(sleep.call_args.args[0], 0)
 
     def test_claude_fallback_waits_for_openrouter_minute_limit_without_retry_hint(self):
         elapsed = 0

@@ -281,6 +281,12 @@ def _stream_response(response, emit) -> dict:
     raise ReviewFailure("provider_stream_incomplete")
 
 
+def _block_text(content):
+    if isinstance(content, str):
+        return content
+    return "\n".join(b["text"] for b in content if b["type"] == "text")
+
+
 def _chat_messages(messages):
     """Translate the runner's history, keeping tool outputs in the tool role."""
     for message in messages:
@@ -288,27 +294,30 @@ def _chat_messages(messages):
         if isinstance(content, str):
             yield message
             continue
-        if content and content[0]["type"] == "tool_result":
-            for block in content:
-                yield {"role": "tool", "tool_call_id": block["tool_use_id"], "content": block["content"]}
-            continue
-        text = "\n".join(b["text"] for b in content if b["type"] == "text")
+        for block in content:
+            if block["type"] == "tool_result":
+                yield {"role": "tool", "tool_call_id": block["tool_use_id"], "content": _block_text(block["content"])}
+        text = _block_text(content)
         calls = [{"id": b["id"], "type": "function",
                   "function": {"name": b["name"], "arguments": json.dumps(b["input"])}}
                  for b in content if b["type"] == "tool_use"]
         item = {"role": message["role"], "content": text or None}
         if calls:
             item["tool_calls"] = calls
-        yield item
+        if text or calls:
+            yield item
 
 
 def _chat_payload(payload):
     # Sophea's free model supports tools but rejects thinking controls.
-    body = {key: payload[key] for key in ("model", "max_tokens", "temperature")}
+    body = {"model": payload["model"], "max_tokens": payload["max_tokens"],
+            "temperature": payload.get("temperature", 0), "stream_options": {"include_usage": True}}
     body["messages"] = list(_chat_messages(payload["messages"]))
-    if "tools" in payload:
+    if payload.get("system"):
+        body["messages"].insert(0, {"role": "system", "content": _block_text(payload["system"])})
+    if payload.get("tools"):
         body["tools"] = [{"type": "function", "function": {
-            "name": tool["name"], "description": tool["description"], "parameters": tool["input_schema"],
+            "name": tool["name"], "description": tool.get("description", ""), "parameters": tool["input_schema"],
         }} for tool in payload["tools"]]
     return body
 
@@ -342,13 +351,17 @@ def _chat_result(text, calls, finish):
 
 
 def _chat_stream_response(response, emit):
-    text, calls, finish = [], {}, None
+    text, calls, finish, usage = [], {}, None, None
     for raw in _stream_data(response):
         if raw == b"[DONE]":
-            return _chat_result(text, calls, finish)
+            result = _chat_result(text, calls, finish)
+            if usage:
+                result["usage"] = {"input_tokens": usage["prompt_tokens"], "output_tokens": usage["completion_tokens"]}
+            return result
         event = json.loads(raw)
         if "error" in event:
             raise ReviewFailure("provider_stream_error")
+        usage = event.get("usage") or usage
         for choice in event["choices"]:
             if choice.get("index", 0) != 0:
                 continue

@@ -155,6 +155,11 @@ def configured_fallback_provider(primary_provider: str) -> str:
 
 def anthropic_base_url(provider: str) -> str:
     """Normalize operator input for both the probe and Claude's SDK routes."""
+    if provider == "sophea":
+        port = os.environ.get("SOPHEA_LOCAL_PORT", "")
+        if not port.isdecimal() or not 1 <= int(port) <= 65535:
+            raise RuntimeError("Sophea review adapter unavailable")
+        return f"http://127.0.0.1:{int(port)}"
     primary = os.environ.get("CLAUDE_REVIEW_PROVIDER") or os.environ.get("DIRECT_REVIEW_PROVIDER") or provider
     # An Observable Chat Completions primary has no Messages credentials to resolve.
     primary = _provider_name(primary)
@@ -186,17 +191,17 @@ def _probe_request(api_key: str, kind: str, provider: str, model: str) -> urllib
         "messages": [{"role": "user", "content": 'Return only {"status":"ok"}.'}],
     }
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    url = {
-        "ollama-cloud": CHAT_COMPLETIONS_URL,
-        "openrouter": OPENROUTER_CHAT_COMPLETIONS_URL,
-        "nvidia": NVIDIA_CHAT_COMPLETIONS_URL,
-        "nous": NOUS_CHAT_COMPLETIONS_URL,
-    }[provider]
     if kind == "json":
+        url = {
+            "ollama-cloud": CHAT_COMPLETIONS_URL,
+            "openrouter": OPENROUTER_CHAT_COMPLETIONS_URL,
+            "nvidia": NVIDIA_CHAT_COMPLETIONS_URL,
+            "nous": NOUS_CHAT_COMPLETIONS_URL,
+        }[provider]
         body["stream"] = True
         if provider in PLAIN_JSON_PROVIDERS:
             body = completion_payload(body, provider)
-    if kind in {"tools", "claude"}:
+    else:
         # Probe the same Anthropic route used by the Claude action, including
         # an operator-provided base URL. A chat response cannot prove tool support.
         url = messages_url(provider)
@@ -211,10 +216,9 @@ def _probe_request(api_key: str, kind: str, provider: str, model: str) -> urllib
             }],
             "messages": [{"role": "user", "content": "Call review_model_preflight with status ok."}],
         })
-        # Ollama supports function calling on its Messages API, but does not
-        # fully support tool-choice controls. Ask the model to call the tool
-        # and validate the returned tool_use block without forcing the choice.
-        if provider != "ollama-cloud":
+        # Sophea reports finish_reason=stop for a forced function. As with
+        # Ollama, require an actual tool_use block using normal tool selection.
+        if provider not in {"ollama-cloud", "sophea"}:
             body["tool_choice"] = {"type": "tool", "name": "review_model_preflight"}
         if kind == "claude":
             body["tools"] = []
@@ -510,10 +514,10 @@ def _export_probe_diagnostics(output_path: str, diagnostics: dict, primary_ready
             output.write(f"{role}_reason={safe_label(reason)} {details}\n")
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--probe", choices=["json", "tools", "claude"], required=True)
-    args = parser.parse_args(argv)
+def _primary_credentials(kind: str) -> tuple[str, str]:
+    if kind == "claude" and os.environ.get("DIRECT_REVIEW_PROVIDER") == "sophea":
+        # A failed adapter startup must still allow the independent fallback probe.
+        return "sophea", os.environ.get("SOPHEA_LOCAL_TOKEN", "")
     provider, api_key, _ = provider_config()
     if not api_key:
         key_name = {
@@ -521,13 +525,21 @@ def main(argv: list[str] | None = None) -> int:
             "nvidia": "NVIDIA_API_KEY", "nous": "NOUS_API_KEY",
         }[provider]
         raise RuntimeError(f"{key_name} must be configured as a GitHub Actions secret for {provider}")
-    # Reject incompatible transport before probing and export the same normalized
-    # base for every Claude stage, including token-counting and Messages requests.
-    base_url = anthropic_base_url(provider) if args.probe in {"tools", "claude"} else ""
+    return provider, api_key
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--probe", choices=["json", "tools", "claude"], required=True)
+    args = parser.parse_args(argv)
+    provider, api_key = _primary_credentials(args.probe)
     model = configured_model()
     fallback = configured_fallback_model()
     fallback_provider = configured_fallback_provider(provider)
-    normalized_fallback_provider, fallback_api_key, _ = provider_config(fallback_provider)
+    if fallback_provider == provider:
+        normalized_fallback_provider, fallback_api_key = provider, api_key
+    else:
+        normalized_fallback_provider, fallback_api_key, _ = provider_config(fallback_provider)
     diagnostics: dict = {}
     primary_ready, fallback_ready = probe_models(
         api_key, args.probe, provider, model, fallback,
@@ -537,6 +549,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     selected_model = model if primary_ready else fallback
     selected_provider = provider if primary_ready else normalized_fallback_provider
+    base_url = anthropic_base_url(provider) if args.probe != "json" and primary_ready else ""
     secondary_base_url = ""
     if args.probe in {"tools", "claude"} and fallback and fallback_ready:
         secondary_base_url = anthropic_base_url(normalized_fallback_provider)
