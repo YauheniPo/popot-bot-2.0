@@ -152,8 +152,8 @@ class CollectUserReportTest(unittest.TestCase):
         self.assertNotIn("supports_join_request_queries", report["user"]["field_availability"])
         self.assertEqual(full_chat, report["chat_full_info"]["data"])
         fields = report["chat_full_info"]["field_availability"]
-        self.assertEqual(fields["share_theme"], {"returned": True, "value": full_chat["share_theme"]})
-        self.assertEqual(fields["ton_wallet_card"], {"returned": False, "value": None})
+        self.assertEqual({"returned": True, "value": full_chat["share_theme"]}, fields["share_theme"])
+        self.assertEqual({"returned": False, "value": None}, fields["ton_wallet_card"])
         self.assertNotIn("can_send_gift", fields)
 
     def test_collects_every_profile_photo_page(self) -> None:

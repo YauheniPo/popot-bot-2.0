@@ -48,7 +48,7 @@ _WORKED_EXAMPLE = re.compile(
     re.I | re.S)
 _PROMOTION = re.compile(r"\b(?:dm me|giveaway|promo code|use my code|refer a friend|промокод\w*|розыгрыш\w*)\b", re.I)
 _REACTION = re.compile(
-    r"^\s*(?:thanks|thank you|i love|looking forward to|can't wait|спасибо|жду)\b[^.!?\n]*[.!?]*\s*$", re.I)
+    r"(?:thanks|thank you|i love|looking forward to|can't wait|спасибо|жду)\b[^.!?\n]*[.!?]*", re.I)
 
 
 def post_text(text):
@@ -61,7 +61,7 @@ def _relevant_post(item):
         return True
     text = post_text(item.get("evidence") or "")
     parent = post_text(item.get("x_reply_to", {}).get("text", ""))
-    if _PROMOTION.search(text) or _REACTION.match(text):
+    if _PROMOTION.search(text) or _REACTION.fullmatch(text.strip()):
         return False
     if not (_AI_TOPIC.search(text) or _AI_TOPIC.search(parent)):
         return False

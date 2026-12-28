@@ -38,6 +38,13 @@ class SelectDailyTests(unittest.TestCase):
         chosen, _ = select_daily(rows, 12, [])
         self.assertEqual(chosen, rows[:4])
 
+    def test_whitespace_around_a_reaction_does_not_hide_a_second_line(self):
+        reaction = " \tThanks for the Codex release!! \n"
+        update = "Thanks" + "\u00a0" * 1000 + "\nCodex now supports Linux"
+        posts = [dict(ROWS[i], evidence_kind="x_post", primary_source="@engineer", evidence=text)
+                 for i, text in enumerate((reaction, update))]
+        self.assertEqual(select_daily(posts, 2, []), ([posts[1]], "no_ratings"))
+
     def test_primary_priority_cannot_flood_the_final_list_with_one_x_author(self):
         posts = [dict(ROWS[i], primary_source="@engineer", evidence_kind="x_post",
                       evidence=f"Codex added support for platform {i}") for i in range(4)]
