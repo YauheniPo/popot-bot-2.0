@@ -495,10 +495,12 @@ together. Leave `CLAUDE_REVIEW_BASE_URL` and `OBSERVABLE_REVIEW_BASE_URL` unset
 when using standard endpoints. A successful probe establishes compatibility for
 that request, not future uptime or review accuracy on all code.
 
-The `review-results` job checks that **every selected method** actually returned
-and published a validated result. A green diagnostic/publication step is not
-proof of a completed review. Missing results fail this aggregate check even when
-the individual corroborating jobs use `continue-on-error` to publish diagnostics.
+The `review-results` job requires validated, published results from Direct API
+and Claude Code in mode `0`, Direct API alone in mode `1`, and Claude Code alone
+in mode `2`. Observable Messages provides an additional review in modes `0` and
+`2`. A partial or failed Observable review does not fail the aggregate check.
+Check the Observable report for the number of validated chunks, since the job
+can successfully publish a failure report.
 Direct preflight **and review/publication failures** and Claude preflight reasons are reported on the PR;
 Observable reports completed, failed and skipped chunks. Retry only after the
 reported cooldown/reset or after fixing the model/provider configuration.
