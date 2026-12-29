@@ -63,6 +63,23 @@ class FeedbackTests(unittest.TestCase):
         self.assertEqual(report["baseline"]["correct_order"], 0)
         self.assertEqual(report["replay"], {"rated": 2, "pairs_3_vs_1": 1, "correct_order": 1})
 
+    def test_replay_keeps_original_author_limit_for_a_short_issue(self):
+        from feedback import compare_run
+        raw = {"mode": "daily", "run_id": self.RUN_ID, "generated_at": "2026-09-28T09:00:00Z",
+               "limit": 10, "items": []}
+        for score, text in [(3, "Codex released a sandbox"), (1, "Claude API prices dropped")]:
+            item = dict(self.item, url=f"https://x.com/author/status/{score}", title=text, evidence=text,
+                        primary_source="@author", evidence_kind="x_post")
+            raw["items"].append(item)
+            card, _ = self.store.reserve_card(self.RUN_ID, item, "chat", "", "9")
+            self.store.mark_sent(card, score)
+            self.store.rate(card, "chat", score, "9", score)
+        path = self.state / f"raw-{self.RUN_ID}.json"
+        path.write_text(json.dumps(raw))
+        report = compare_run(path, self.state, "9")
+        for group in ("baseline", "replay"):
+            self.assertEqual(report[group]["pairs_3_vs_1"], 1)
+
     def test_rating_is_bound_to_owner_message_and_can_be_changed(self):
         card_id, fresh = self.store.reserve_card(self.RUN_ID, self.item, "-1001", "42", "9")
         self.assertTrue(fresh)
@@ -132,6 +149,20 @@ class FeedbackTests(unittest.TestCase):
         self.assertGreater(preference_bonus(next_tool, history), 0)
         self.assertLess(preference_bonus(next_stocks, history), 0)
         self.assertGreater(preference_bonus(next_tool, history), preference_bonus(next_stocks, history))
+
+    def test_x_ratings_follow_content_instead_of_the_account(self):
+        old = dict(title="Codex rate limits", evidence="Codex rate limits increased",
+                   category="practice", source_ids=["author"], url="https://x.com/author/status/1")
+        post = dict(old, url="https://x.com/author/status/2", evidence_kind="x_post",
+                    title="Merry Christmas", evidence="Merry Christmas")
+        history = [dict(old, score=3)]
+        self.assertEqual(preference_bonus(post, history), 0)
+        linked = dict(post, title="Update", evidence="See example.org/codex/rate/limits")
+        self.assertEqual(preference_bonus(linked, history), 0)
+        reply = dict(post, title="Doubled", evidence="Doubled",
+                     x_reply_to={"text": "What about Codex rate limits?"})
+        self.assertGreater(preference_bonus(reply, history), 0)
+        self.assertLess(preference_bonus(reply, [dict(old, score=1)]), 0)
 
     def test_delivery_sends_each_item_once_and_records_message(self):
         raw = self.state / f"raw-{self.RUN_ID}.json"

@@ -385,7 +385,82 @@ class ObservableReviewTests(unittest.TestCase):
         for step in third["steps"]:
             if "observable_review.py run" in step.get("run", ""):
                 self.assertNotIn("GITHUB_TOKEN", step.get("env", {}))
+                self.assertEqual(step["env"]["SOPHEA_API_KEY"], "${{ secrets.SOPHEA_API_KEY }}")
+            else:
+                self.assertNotIn("SOPHEA_API_KEY", step.get("env", {}))
         self.assertTrue(any("observable_review.py publish" in s.get("run", "") for s in third["steps"]))
+
+    def test_sophea_primary_and_openrouter_fallback_ignore_custom_gateway(self):
+        with mock.patch.dict(os.environ, {
+            "CLAUDE_REVIEW_PROVIDER": "sophea", "CLAUDE_REVIEW_MODEL": "primary:free",
+            "CLAUDE_REVIEW_BASE_URL": "https://gateway.example.test",
+            "CLAUDE_REVIEW_FALLBACK_PROVIDER": "openrouter", "CLAUDE_REVIEW_FALLBACK_MODEL": "backup:free",
+            "OPENROUTER_API_KEY": "backup-key", "SOPHEA_API_KEY": "primary-key",
+        }, clear=True):
+            primary, fallback = observer.routes()
+            self.assertEqual(primary["endpoint"], "https://platform.sophea.ai/api/v1/chat/completions")
+            self.assertEqual(primary["key"], "primary-key")
+            self.assertEqual(fallback["endpoint"], "https://openrouter.ai/api/v1/messages")
+            self.assertEqual(fallback["key"], "backup-key")
+            report = {"status": "success", "attempts": [
+                {"role": "primary", "provider": "sophea", "model": "primary:free",
+                 "outcome": "valid_json", "number": 1, "chunk": 1}]}
+            text = observer.diagnostics(report)
+            self.assertIn(primary["endpoint"], text)
+            self.assertIn("Chat Completions", text)
+            self.assertNotIn("Messages API", text)
+            self.assertIn("| primary 1 | 1 | sophea | primary:free | valid_json |", text)
+
+    def test_sophea_fallback_is_free_and_isolated_from_primary_gateway(self):
+        with mock.patch.dict(os.environ, {
+            "CLAUDE_REVIEW_PROVIDER": "openrouter", "CLAUDE_REVIEW_MODEL": "primary:free",
+            "CLAUDE_REVIEW_BASE_URL": "https://gateway.example.test",
+            "CLAUDE_REVIEW_FALLBACK_PROVIDER": "sophea", "CLAUDE_REVIEW_FALLBACK_MODEL": "backup:free",
+            "OPENROUTER_API_KEY": "primary-key", "SOPHEA_API_KEY": "backup-key",
+        }, clear=True):
+            primary, fallback = observer.routes()
+            self.assertEqual(primary["endpoint"], "https://gateway.example.test/v1/messages")
+            self.assertEqual(primary["key"], "primary-key")
+            self.assertEqual(fallback["endpoint"], "https://platform.sophea.ai/api/v1/chat/completions")
+            self.assertEqual(fallback["key"], "backup-key")
+            self.assertIsNone(observer._route_skip_reason(fallback, {"free_daily": True, "blocked_providers": set()}))
+            del os.environ["SOPHEA_API_KEY"]
+            self.assertEqual(observer.routes()[1]["error"], "missing_provider_key")
+            os.environ["CLAUDE_REVIEW_FALLBACK_MODEL"] = "paid"
+            self.assertEqual(observer.routes()[1]["error"], "unsupported_provider_route")
+
+    def test_sophea_rate_limit_switches_to_independent_messages_fallback(self):
+        report = {"status": "failed", "attempts": []}
+        result = json.dumps({"summary": "Reviewed", "findings": [], "thread_verdicts": []})
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.dict(os.environ, {
+                "CLAUDE_REVIEW_PROVIDER": "sophea", "CLAUDE_REVIEW_MODEL": "primary:free",
+                "CLAUDE_REVIEW_FALLBACK_PROVIDER": "openrouter", "CLAUDE_REVIEW_FALLBACK_MODEL": "backup:free",
+                "SOPHEA_API_KEY": "primary-key", "OPENROUTER_API_KEY": "backup-key",
+            }, clear=True),
+            mock.patch.object(observer.runner, "run_review", side_effect=[
+                observer.runner.RateLimitFailure({"scope": "platform", "retry_after_seconds": 3600}), {},
+            ]) as run,
+            mock.patch.object(observer.publisher, "_claude_final_response", return_value=result),
+            mock.patch.object(observer.publisher, "_normalized_claude_result", return_value=result),
+            redirect_stdout(io.StringIO()),
+        ):
+            root = Path(directory)
+            code = observer.review_attempts(root, "review", set(), report, root/"report.json", "a"*40, "b"*40)
+        self.assertEqual(code, 0)
+        self.assertEqual([c.kwargs["api_key"] for c in run.call_args_list], ["primary-key", "backup-key"])
+        self.assertEqual([a["outcome"] for a in report["attempts"]], ["http_429", "valid_json"])
+        self.assertIn("| fallback 1 | 1 | openrouter | backup:free | valid_json |", observer.diagnostics(report))
+
+    def test_sophea_fallback_diagnostics_show_actual_transport(self):
+        report, _, _, code, _ = self.attempts([
+            observer.runner.RateLimitFailure({"scope": "platform", "quota": "free_daily"}), {},
+        ], models=("primary:free", "backup:free"), fallback_provider="sophea")
+        self.assertEqual(code, 0)
+        details = observer.diagnostics(report)
+        self.assertIn("Chat Completions", details)
+        self.assertIn("Fallback successes: 1", details)
 
     def test_routes_ignore_direct_configuration(self):
         with mock.patch.dict(os.environ, {

@@ -236,22 +236,34 @@ class FeedbackStore:
                 (message_id, run_id, str(chat_id), str(thread_id or ""), str(owner_id)))
 
 
+def _topic_terms(item: dict) -> set[str]:
+    from selection import post_text
+
+    text = " ".join((item["title"], item.get("evidence", ""), item.get("x_reply_to", {}).get("text", "")))
+    return set(_WORDS.findall(post_text(text).lower()))
+
+
 def preference_bonus(item: dict, history: list[dict]) -> float:
     """Bounded, smoothed topic/source similarity from explicit ratings."""
     if not history:
         return 0.0
-    item_words = set(_WORDS.findall((item["title"] + " " + item.get("evidence", "")).lower()))
+    item_words = _topic_terms(item)
     total = 0.0
     weight_sum = 2.0  # prior: a few clicks must not determine the whole digest
     for past in history:
         if past["url"] == item["url"]:
             continue
-        words = set(_WORDS.findall((past["title"] + " " + past.get("evidence", "")).lower()))
-        overlap = len(item_words & words) / max(1, min(len(item_words), len(words)))
-        similarity = (0.35 * (item.get("category") == past.get("category") and bool(item.get("category")))
-                      + 0.25 * (item.get("subcategory") == past.get("subcategory") and bool(item.get("subcategory")))
-                      + 0.20 * bool(set(item.get("source_ids", [])) & set(past.get("source_ids", [])))
-                      + 0.20 * overlap)
+        words = _topic_terms(past)
+        common = len(item_words & words)
+        if item.get("evidence_kind") == "x_post":
+            # The same author can discuss both a model launch and a holiday dinner.
+            similarity = common / max(1, len(item_words | words))
+        else:
+            overlap = common / max(1, min(len(item_words), len(words)))
+            similarity = (0.35 * (item.get("category") == past.get("category") and bool(item.get("category")))
+                          + 0.25 * (item.get("subcategory") == past.get("subcategory") and bool(item.get("subcategory")))
+                          + 0.20 * bool(set(item.get("source_ids", [])) & set(past.get("source_ids", [])))
+                          + 0.20 * overlap)
         if similarity < 0.15:
             continue
         try:
@@ -638,7 +650,7 @@ def compare_run(raw_path: Path, state_dir: Path, owner: str) -> dict:
         raise ValueError("no votes by this owner for the archived run")
     baseline = raw.get("selection", {}).get("baseline_urls", [i["url"] for i in stories])
     # Historical raw files contain the published set only. Unshown items have no labels.
-    proposed, method = select_daily(stories, len(stories), [dict(row) for row in history])
+    proposed, method = select_daily(stories, raw.get("limit", len(stories)), [dict(row) for row in history])
     def order_quality(urls):
         scores = [votes[url] for url in urls if url in votes]
         pairs = [a > b for index, a in enumerate(scores) for b in scores[index + 1:]

@@ -18,8 +18,8 @@ env:
   DIRECT_REVIEW_MODEL: ${{ vars.DIRECT_REVIEW_MODEL || 'recursive/flint-v1.1:free' }}
   DIRECT_REVIEW_FALLBACK_MODEL: ${{ vars.DIRECT_REVIEW_FALLBACK_MODEL || 'upstage/solar-mini-4-5:free' }}
   DIRECT_REVIEW_FALLBACK_PROVIDER: ${{ vars.DIRECT_REVIEW_FALLBACK_PROVIDER || 'nous' }}
-  CLAUDE_REVIEW_PROVIDER: ${{ vars.CLAUDE_REVIEW_PROVIDER || 'openrouter' }}
-  CLAUDE_REVIEW_MODEL: ${{ vars.CLAUDE_REVIEW_MODEL || 'nvidia/nemotron-3.5-lightning:free' }}
+  CLAUDE_REVIEW_PROVIDER: ${{ vars.CLAUDE_REVIEW_PROVIDER || 'sophea' }}
+  CLAUDE_REVIEW_MODEL: ${{ vars.CLAUDE_REVIEW_MODEL || 'qwen4-35b-a3b:free' }}
   CLAUDE_REVIEW_FALLBACK_MODEL: ${{ vars.CLAUDE_REVIEW_FALLBACK_MODEL || 'z-ai/glm-5.3:free' }}
   CLAUDE_REVIEW_FALLBACK_PROVIDER: ${{ vars.CLAUDE_REVIEW_FALLBACK_PROVIDER || 'openrouter' }}
   CLAUDE_REVIEW_BASE_URL: ${{ vars.CLAUDE_REVIEW_BASE_URL || '' }}
@@ -152,6 +152,33 @@ jobs:
           fi
           sleep "${OLLAMA_REVIEW_COOLDOWN_SECONDS}"
 
+      - name: Start the job-local Sophea Messages adapter
+        id: sophea
+        if: env.CLAUDE_REVIEW_PROVIDER == 'sophea'
+        continue-on-error: true
+        shell: bash
+        env:
+          SOPHEA_API_KEY: ${{ secrets.SOPHEA_API_KEY }}
+        run: |
+          set -euo pipefail
+          token="$(openssl rand -hex 32)"
+          echo "::add-mask::$token"
+          port_file="$(mktemp)"
+          trap 'rm -f -- "$port_file"' EXIT
+          SOPHEA_LOCAL_TOKEN="$token" python3 .github/scripts/claude_sophea.py >"$port_file" 2>"$RUNNER_TEMP/sophea.log" &
+          pid=$!
+          echo "pid=$pid" >> "$GITHUB_OUTPUT"
+          for attempt in {1..50}; do
+            if read -r port < "$port_file" && [[ "$port" =~ ^[0-9]+$ ]]; then
+              printf 'port=%s\ntoken=%s\n' "$port" "$token" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            kill -0 "$pid" || break
+            sleep 0.1
+          done
+          echo "::error::Sophea adapter did not start"
+          exit 1
+
       - name: Verify the selected model for Claude tool calling
         id: claude_models
         # Keep attempts recoverable; the final validation and publication gates
@@ -163,6 +190,8 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           NOUS_API_KEY: ${{ secrets.NOUS_API_KEY }}
+          SOPHEA_LOCAL_PORT: ${{ steps.sophea.outputs.port }}
+          SOPHEA_LOCAL_TOKEN: ${{ steps.sophea.outputs.token }}
           DIRECT_REVIEW_PROVIDER: ${{ env.CLAUDE_REVIEW_PROVIDER }}
           DIRECT_REVIEW_MODEL: ${{ env.CLAUDE_REVIEW_MODEL }}
           DIRECT_REVIEW_FALLBACK_MODEL: ${{ env.CLAUDE_REVIEW_FALLBACK_MODEL }}
@@ -252,7 +281,7 @@ jobs:
         uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
         with:
           # Route through ANTHROPIC_BASE_URL with the selected provider's key.
-          anthropic_api_key: &claude_api_key ${{ (steps.claude_models.outputs.provider == 'nous' && secrets.NOUS_API_KEY) || (steps.claude_models.outputs.provider == 'nvidia' && secrets.NVIDIA_API_KEY) || (steps.claude_models.outputs.provider == 'openrouter' && secrets.OPENROUTER_API_KEY) || (steps.claude_models.outputs.provider == 'ollama-cloud' && secrets.OLLAMA_API_KEY) || '' }}
+          anthropic_api_key: &claude_api_key ${{ (steps.claude_models.outputs.provider == 'sophea' && steps.sophea.outputs.token) || (steps.claude_models.outputs.provider == 'nous' && secrets.NOUS_API_KEY) || (steps.claude_models.outputs.provider == 'nvidia' && secrets.NVIDIA_API_KEY) || (steps.claude_models.outputs.provider == 'openrouter' && secrets.OPENROUTER_API_KEY) || (steps.claude_models.outputs.provider == 'ollama-cloud' && secrets.OLLAMA_API_KEY) || '' }}
           # Without an explicit token the action falls back to an OIDC
           # exchange, which needs `id-token: write` (not granted here).
           github_token: ${{ secrets.GITHUB_TOKEN }}
@@ -583,6 +612,16 @@ jobs:
           python3 .github/scripts/claude_review_full.py extract \
             --execution-file "${CLAUDE_EXECUTION_FILE}" \
             --output "${CLAUDE_REVIEW_RESULT_FILE}"
+
+      - name: Stop the job-local Sophea adapter
+        if: always() && steps.sophea.outputs.pid != ''
+        shell: bash
+        env:
+          ADAPTER_PID: ${{ steps.sophea.outputs.pid }}
+        run: |
+          if [[ "$ADAPTER_PID" =~ ^[1-9][0-9]+$ ]] && kill -0 "$ADAPTER_PID" 2>/dev/null; then
+            kill "$ADAPTER_PID"
+          fi
 
       # The pinned action reuses this file and can expose it after a startup
       # failure. Remove the previous route's log before accepting new evidence.
@@ -995,11 +1034,11 @@ jobs:
     env:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      # Observable selects its own models. Both defaults share OpenRouter's free quota.
-      CLAUDE_REVIEW_PROVIDER: ${{ vars.OBSERVABLE_REVIEW_PROVIDER || 'openrouter' }}
-      CLAUDE_REVIEW_MODEL: ${{ vars.OBSERVABLE_REVIEW_MODEL || 'nvidia/nemotron-3-ultra-550b-a55b:free' }}
+      # Observable's fallback uses a separate free quota.
+      CLAUDE_REVIEW_PROVIDER: ${{ vars.OBSERVABLE_REVIEW_PROVIDER || 'sophea' }}
+      CLAUDE_REVIEW_MODEL: ${{ vars.OBSERVABLE_REVIEW_MODEL || 'qwen4-35b-a3b:free' }}
       CLAUDE_REVIEW_FALLBACK_PROVIDER: ${{ vars.OBSERVABLE_REVIEW_FALLBACK_PROVIDER || 'openrouter' }}
-      CLAUDE_REVIEW_FALLBACK_MODEL: ${{ vars.OBSERVABLE_REVIEW_FALLBACK_MODEL || 'google/gemma-4-31b-it:free' }}
+      CLAUDE_REVIEW_FALLBACK_MODEL: ${{ vars.OBSERVABLE_REVIEW_FALLBACK_MODEL || 'particle-ai/particle-1:free' }}
       # A different provider must never inherit Claude Code's custom gateway.
       CLAUDE_REVIEW_BASE_URL: ${{ vars.OBSERVABLE_REVIEW_BASE_URL || '' }}
       OBSERVABLE_REVIEW_MAX_TURNS: ${{ vars.OBSERVABLE_REVIEW_MAX_TURNS || '16' }}
@@ -1037,6 +1076,7 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           NOUS_API_KEY: ${{ secrets.NOUS_API_KEY }}
+          SOPHEA_API_KEY: ${{ secrets.SOPHEA_API_KEY }}
           PYTHONUNBUFFERED: '1'
         # No GitHub token is exposed to the model/tool execution step.
         run: python3 .github/scripts/observable_review.py run --report "${RUNNER_TEMP}/observable-review-report.json"

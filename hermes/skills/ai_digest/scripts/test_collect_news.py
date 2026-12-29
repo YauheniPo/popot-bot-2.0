@@ -49,6 +49,7 @@ class CollectNewsTests(unittest.TestCase):
                               "assert '--subreddits=LocalLLaMA,MachineLearning' in sys.argv\n"
                               "assert '--days=1' in sys.argv and '--search=reddit,hackernews' in sys.argv\n"
                               "assert '--no-browser-cookies' in sys.argv and '--research-only' in sys.argv\n"
+                              "assert os.environ['LAST30DAYS_ENGINE'] == 'python'\n"
                               "assert os.path.samefile(os.getcwd(), os.environ['HOME']) and 'TEST_SECRET' not in os.environ\n"
                               + "print(" + repr(json.dumps(payload)) + ")")
             with patch.dict("os.environ", AI_DIGEST_LAST30DAYS_SCRIPT=str(engine),
@@ -187,6 +188,81 @@ class CollectNewsTests(unittest.TestCase):
         self.assertEqual(items[0]["primary_source"], "@thsottiaux")
         self.assertIn("Codex release notes", items[0]["evidence"])
 
+    def test_x_reaction_cannot_hide_a_matching_article_or_qualify_by_link_text(self):
+        key = (int(NOW.timestamp() * 1000) - 1288834974657) << 22
+        posts = {f"https://x.com/Selected/status/{key}": "I love the new Codex release!",
+                 f"https://x.com/Selected/status/{key - 1}": 'Welcome back <a href="https://t.co/x">openai.com/releases</a>'}
+        config = {"version": 1, "sources": [
+            {"id": "selected", "type": "searxng", "query": "coding", "x_account": "Selected"},
+            {"id": "feed", "type": "rss", "url": "https://feed.test/rss"}]}
+
+        def fetch(address, size):
+            query = parse_qs(urlsplit(address).query)
+            if "q" in query:
+                return json.dumps({"results": [{"url": url} for url in posts]}).encode()
+            if "url" in query:
+                return json.dumps({"author_url": "https://x.com/Selected",
+                                   "html": "<p>" + posts[query["url"][0]] + "</p>"}).encode()
+            if address == "https://feed.test/rss":
+                return b"""<rss><channel><item><title>Codex release</title><link>https://feed.test/story</link>
+                  <pubDate>Fri, 25 Sep 2026 11:00:00 GMT</pubDate><description>Release notes</description>
+                  </item></channel></rss>"""
+            raise TimeoutError
+
+        with patch("collect_news._public_url"), patch.dict("os.environ", AI_DIGEST_SEARCH_URL="https://search.test"):
+            result = collect(config, now=NOW, fetch=fetch)
+        self.assertEqual([item["url"] for item in result["items"]], ["https://feed.test/story"])
+        self.assertEqual(result["selection"]["x_filtered"], 2)
+        self.assertEqual(result["stats"], {"fetched": 3, "after_dedup": 3, "repeated_excluded": 0, "returned": 1})
+
+    def test_identical_x_replies_are_checked_against_their_own_parents(self):
+        from collect_news import _item
+        posts = []
+        replies = {}
+        for i, question in enumerate(["Does this game work?", "Does Codex work offline?", "Can I run Qwen?"]):
+            key = str(1720000000000000001 + i)
+            url = f"https://x.com/Selected/status/{key}"
+            post = _item("Yes, on Linux.", url, NOW, "Yes, on Linux.", "selected", NOW, 24, 200)
+            posts.append(dict(post, primary_source="@Selected", evidence_kind="x_post"))
+            replies[key] = {"id_str": key, "user": {"screen_name": "Selected"},
+                            "in_reply_to_status_id_str": str(i + 1),
+                            "parent": {"id_str": str(i + 1), "user": {"screen_name": "Reader"}, "text": question}}
+
+        def fetch(address, size):
+            return json.dumps(replies[parse_qs(urlsplit(address).query)["id"][0]]).encode()
+
+        with patch("collect_news._collect_sources", return_value=([*posts, dict(posts[1])], [])):
+            result = collect({"version": 1, "sources": []}, now=NOW, fetch=fetch, limit=6)
+        self.assertEqual(result["request_report"]["by_host"]["cdn.syndication.twimg.com"]["ok"], 3)
+        self.assertEqual([item["urls"] for item in result["items"]],
+                         [[post["url"], f"https://x.com/Reader/status/{i}"] for i, post in enumerate(posts[1:], 2)])
+
+    def test_repeated_x_post_never_uses_the_reply_lookup_budget(self):
+        url = "https://x.com/Selected/status/1720000000000000001"
+        post = {"url": url, "urls": [url], "evidence_kind": "x_post", "title": "Codex release"}
+        fetch = MagicMock()
+        with patch("collect_news._collect_sources", return_value=([post], [])):
+            result = collect({"version": 1, "sources": []}, now=NOW, fetch=fetch,
+                             seen_items=[{"url": url.lower(), "title": post["title"]}])
+        fetch.assert_not_called()
+        self.assertEqual(result["items"], [])
+        self.assertEqual(result["stats"]["repeated_excluded"], 1)
+        self.assertEqual(result["selection"]["x_filtered"], 0)
+
+    def test_x_candidates_keep_the_repeat_check_for_merged_articles(self):
+        from collect_news import _item
+        url = "https://news.test/new"
+        article = _item("Codex release", url, NOW, "Details", "feed", NOW, 24, 200)
+        mirror = _item("Codex release", "https://mirror.test/new", NOW, "Details", "mirror", NOW, 24, 200)
+        post = _item("Hello", "https://x.com/Selected/status/1720000000000000001", NOW,
+                     "Hello", "selected", NOW, 24, 200)
+        post.update(primary_source="@Selected", evidence_kind="x_post")
+        with patch("collect_news._collect_sources", return_value=([post, article, mirror], [])):
+            result = collect({"version": 1, "sources": []}, now=NOW, fetch=MagicMock(side_effect=TimeoutError),
+                             seen_items=[{"url": url, "title": "Original headline"}])
+        self.assertEqual(result["items"], [])
+        self.assertEqual(result["stats"]["repeated_excluded"], 1)
+
     def test_selected_x_reply_keeps_its_author_and_cites_the_parent(self):
         from feedback import _card_text
         key = str((int(NOW.timestamp() * 1000) - 1288834974657) << 22)
@@ -207,11 +283,16 @@ class CollectNewsTests(unittest.TestCase):
             return json.dumps({"id_str": key, "user": {"screen_name": "selected"},
                                "in_reply_to_status_id_str": parent_id, "in_reply_to_screen_name": "Engineer",
                                "parent": {"id_str": parent_id, "user": {"screen_name": "Engineer"},
-                                          "text": "Does it work offline?"},
+                                          "text": "Does Codex work offline?"},
                                "quoted_tweet": {"text": "Unrelated quote"}}).encode()
 
-        with patch("collect_news._public_url"), patch.dict("os.environ", AI_DIGEST_SEARCH_URL="https://search.test"):
-            result = collect(config, now=NOW, fetch=fetch)
+        history = [{"title": "Local coding agents", "score": 3, "url": "https://example.test/old"}]
+        with patch("collect_news._public_url"), patch.dict("os.environ", AI_DIGEST_SEARCH_URL="https://search.test"), \
+                patch("selection._ask_hermes", return_value=[0]) as ask:
+            result = collect(config, now=NOW, fetch=fetch, history=history)
+        candidate, = ask.call_args.args[0]["candidates"]
+        self.assertEqual(candidate["reply_to"], "Does Codex work offline?")
+        self.assertEqual(candidate["excerpt"], "Yes, on Linux.")
         item, = result["items"]
         self.assertEqual((item["primary_source"], item["url"], item["evidence"]),
                          ("@Selected", url, "Yes, on Linux."))
@@ -220,12 +301,12 @@ class CollectNewsTests(unittest.TestCase):
         self.assertEqual(result["request_report"]["by_host"]["cdn.syndication.twimg.com"]["ok"], 1)
         for analysis in ("Автор подтвердил поддержку Linux.", ""):
             card = _card_text(item, 1, 1, analysis)
-            for value in ("@Selected", "Yes, on Linux.", url, "@Engineer", "Does it work offline?", parent_url):
+            for value in ("@Selected", "Yes, on Linux.", url, "@Engineer", "Does Codex work offline?", parent_url):
                 self.assertIn(value, card)
             self.assertNotIn("Unrelated quote", card)
 
     def test_x_context_skips_unrelated_urls_and_bounds_long_self_replies(self):
-        from collect_news import _hydrate_items
+        from collect_news import _hydrate_x_posts
         from feedback import _card_text
         key = "1720000000000000002"
         url = f"https://x.com/Selected/status/{key}"
@@ -236,7 +317,7 @@ class CollectNewsTests(unittest.TestCase):
         post = {"id_str": key, "user": parent["user"], "in_reply_to_status_id_str": parent["id_str"],
                 "parent": parent}
         fetch = MagicMock(return_value=json.dumps(post).encode())
-        _hydrate_items([dict(item, url="https://example.org/status/" + key), item], {}, fetch)
+        _hydrate_x_posts([dict(item, url="https://example.org/status/" + key), item], {}, fetch)
         fetch.assert_called_once()
         card = _card_text(item, 1, 1)
         self.assertIn("@Selected", card)
@@ -244,8 +325,53 @@ class CollectNewsTests(unittest.TestCase):
         self.assertIn("…", card)
         self.assertNotIn("end of post", card)
 
+    def test_x_dated_search_with_unavailable_context_keeps_only_standalone_news(self):
+        source = {"id": "selected", "type": "searxng", "query": "site:x.com/Selected AI",
+                  "x_account": "Selected"}
+        key = (int(NOW.timestamp() * 1000) - 1288834974657) << 22
+        texts = ["Merry Christmas", "Second reset landing tomorrow", "Codex doubled API rate limits"]
+        posts = {f"https://x.com/Selected/status/{key-i}": text for i, text in enumerate(texts)}
+
+        def fetch(address, _size):
+            query = parse_qs(urlsplit(address).query)
+            if "q" in query:
+                results = [] if query["q"] == [source["query"]] else [{"url": url} for url in posts]
+                return json.dumps({"results": results}).encode()
+            if "url" in query:
+                return json.dumps({"author_url": "https://x.com/Selected",
+                                   "html": "<p>" + posts[query["url"][0]] + "</p>"}).encode()
+            self.assertEqual(urlsplit(address).hostname, "cdn.syndication.twimg.com")
+            raise TimeoutError("unavailable")
+
+        with patch("collect_news._public_url"), patch.dict("os.environ", AI_DIGEST_SEARCH_URL="https://search.test"), \
+                patch("selection._ask_hermes", side_effect=TimeoutError("private")):
+            result = collect({"version": 1, "sources": [source]}, now=NOW, fetch=fetch,
+                             history=[{"url": "https://example.test/old", "score": 3, "title": "Codex"}])
+        item, = result["items"]
+        self.assertEqual(item["evidence"], texts[-1])
+        self.assertIn("x_context_issue", item)
+        self.assertEqual(result["selection"]["x_filtered"], 2)
+        self.assertEqual(result["selection"]["fallback_reason"], "timeout")
+        self.assertEqual(result["source_stats"]["selected"]["selected"], 1)
+        self.assertEqual(result["request_report"]["by_host"]["cdn.syndication.twimg.com"]["failed"], 3)
+
+    def test_x_context_budget_favors_newest_and_marks_unchecked_posts(self):
+        from collect_news import _hydrate_x_posts
+        older, newer = [
+            {"url": f"https://x.com/Selected/status/{key}", "published_at": published,
+             "evidence_kind": "x_post"}
+            for key, published in [(1720000000000000001, "2026-09-25T10:00:00Z"),
+                                   (1720000000000000002, "2026-09-25T11:00:00Z")]]
+        fetch = MagicMock(return_value=json.dumps({"id_str": newer["url"].split("/")[-1],
+                                                   "user": {"screen_name": "Selected"}}).encode())
+        with patch("selection.MAX_GROUP_CANDIDATES", 1):
+            _hydrate_x_posts([older, newer], {}, fetch)
+        fetch.assert_called_once()
+        self.assertIn("x_context_issue", older)
+        self.assertNotIn("x_context_issue", newer)
+
     def test_x_context_only_uses_a_matching_reply_and_parent(self):
-        from collect_news import _hydrate_items
+        from collect_news import _hydrate_x_posts
         from feedback import _card_text
         key = "1720000000000000002"
         url = f"https://x.com/Selected/status/{key}"
@@ -269,7 +395,7 @@ class CollectNewsTests(unittest.TestCase):
                 item = {"url": url, "urls": [url], "evidence_kind": "x_post", "title": "Public reply",
                         "evidence": "Verified text", "full_text_available": False}
                 fetch = MagicMock(side_effect=[payload if isinstance(payload, Exception) else json.dumps(payload).encode()])
-                _hydrate_items([item], {}, fetch)
+                _hydrate_x_posts([item], {}, fetch)
                 fetch.assert_called_once()
                 card = _card_text(item, 1, 1)
                 self.assertIn("Verified text", card)
@@ -286,7 +412,7 @@ class CollectNewsTests(unittest.TestCase):
                     self.assertNotIn("Не удалось проверить", card)
 
     def test_x_identifiers_require_ascii(self):
-        from collect_news import _hydrate_items, _x_author
+        from collect_news import _hydrate_x_posts, _x_author
         key = "1720000000000000002"
         url = f"https://x.com/Selected/status/{key}"
         self.assertEqual(_x_author({"user": {"screen_name": "\u00dcn\u00efc\u00f6d\u00e9"}}), "")
@@ -301,7 +427,7 @@ class CollectNewsTests(unittest.TestCase):
                         "evidence": "Verified text", "full_text_available": False}
                 payload = {"id_str": key, "user": {"screen_name": "Selected"}, **fields}
                 fetch = MagicMock(return_value=json.dumps(payload).encode())
-                _hydrate_items([item], {}, fetch)
+                _hydrate_x_posts([item], {}, fetch)
                 fetch.assert_called_once()
                 self.assertEqual(item["urls"], expected_urls)
                 if outcome == "x_context_issue":
@@ -1537,7 +1663,7 @@ class CollectNewsTests(unittest.TestCase):
                   "sources": []}
         fake_result = {"schema_version": 1, "mode": "daily", "generated_at": "2026-09-25T12:00:00Z",
                        "window_hours": 24, "limit": 1, "topic": "", "items": [], "source_issues": [],
-                       "run_id": ""}
+                       "run_id": "", "selection": {"x_filtered": 2, "baseline_urls": ["private"]}}
         with tempfile.TemporaryDirectory() as directory:
             sources_path = Path(directory) / "sources.json"
             sources_path.write_text(_json.dumps(config))
@@ -1553,6 +1679,8 @@ class CollectNewsTests(unittest.TestCase):
             self.assertEqual(len(runs_lines), 1)
             run_record = _json.loads(runs_lines[0])
             self.assertEqual(run_record["returned"], 0)
+            self.assertEqual(run_record["selection"]["x_filtered"], 2)
+            self.assertNotIn("private", runs_lines[0])
 
     def test_runtime_run_id_is_used_and_cannot_overwrite_a_previous_collection(self):
         from collect_news import main

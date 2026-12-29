@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 import ai_review_preflight as transport
 import claude_review_runner as runner
 import pr_review_context as publisher
-from review_execution import observable_execution_report, safe_label, technical_metadata
+from review_execution import SOPHEA_CHAT_URL, observable_execution_report, safe_label, technical_metadata
 
 LABEL = "ObservableMessagesReview"
 PREFIX = "observable"
@@ -86,6 +86,16 @@ def _write_private_report(path: Path, report: dict) -> None:
             pass
 
 
+def _route_config(provider: str, model: str) -> tuple[str, str, str]:
+    if provider.strip().lower() == "sophea":
+        if not model.endswith(":free"):
+            raise RuntimeError("Sophea requires a free model")
+        # Sophea has no Messages endpoint. Never forward its key to a custom gateway.
+        return "sophea", os.environ.get("SOPHEA_API_KEY", "").strip(), SOPHEA_CHAT_URL
+    canonical, key, _ = transport.provider_config(provider)
+    return canonical, key, transport.messages_url(canonical)
+
+
 def routes() -> list[dict]:
     """Both agent reviewers share CLAUDE_REVIEW_*; never inherit Direct API routing."""
     provider = os.environ.get("CLAUDE_REVIEW_PROVIDER", "openrouter")
@@ -101,8 +111,7 @@ def routes() -> list[dict]:
     for provider, model, role in candidates:
         route = {"provider": provider, "model": model, "role": role, "key": "", "endpoint": ""}
         try:
-            canonical, key, _ = transport.provider_config(provider)
-            endpoint = transport.messages_url(canonical)
+            canonical, key, endpoint = _route_config(provider, model)
             url = urlsplit(endpoint)
             if url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment:
                 raise RuntimeError("invalid endpoint")
@@ -526,9 +535,12 @@ def _rate_limit_diagnostics(report: dict) -> list[str]:
 
 def diagnostics(report: dict) -> str:
     execution = observable_execution_report(report.get("attempts", []), report.get("total_chunks", 0))
+    transports = dict.fromkeys("Sophea Chat Completions" if attempt["provider"] == "sophea" else "Messages API"
+                               for attempt in report["attempts"])
+    transport_label = " / ".join(transports) or "Messages API"
     lines = [f"## {LABEL}", "", technical_metadata(execution), "",
              f"Result: **{safe_label(report['status'])}**",
-             "Execution: independent Messages API tool loop.", "",
+             f"Execution: independent {transport_label} tool loop.", "",
              "<details>", "<summary>Execution history</summary>", "",
              "| Attempt | Chunk | Provider | Model | Outcome | Seconds |",
              "| --- | --- | --- | --- | --- | --- |"]

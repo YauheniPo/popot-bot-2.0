@@ -7,7 +7,9 @@ import re
 from collections.abc import Mapping
 
 
+SOPHEA_CHAT_URL = "https://platform.sophea.ai/api/v1/chat/completions"
 PUBLIC_ENDPOINTS = frozenset({
+    SOPHEA_CHAT_URL,
     "https://ollama.com", "https://ollama.com/v1/chat/completions",
     "https://openrouter.ai/api", "https://openrouter.ai/api/v1/chat/completions",
     "https://integrate.api.nvidia.com", "https://integrate.api.nvidia.com/v1/chat/completions",
@@ -159,6 +161,7 @@ def technical_metadata(report: ExecutionReport) -> str:
 def observable_execution_report(raw_attempts: list[dict], total_chunks: int) -> ExecutionReport:
     """Adapt Observable's JSON attempt records to the shared metadata format."""
     endpoints = {
+        "sophea": SOPHEA_CHAT_URL,
         "openrouter": "https://openrouter.ai/api",
         "ollama-cloud": "https://ollama.com",
         "nvidia": "https://integrate.api.nvidia.com",
@@ -179,9 +182,10 @@ def observable_execution_report(raw_attempts: list[dict], total_chunks: int) -> 
 def claude_execution_report(environment: Mapping[str, str]) -> ExecutionReport:
     """Bounded publication metadata from observed execution, never model prose."""
     primary = environment.get("CLAUDE_REVIEW_PRIMARY_MODEL", environment.get("CLAUDE_REVIEW_MODEL", "unknown"))
+    provider = environment.get("CLAUDE_REVIEW_PROVIDER", "unknown")
     report = ExecutionReport(
-        environment.get("CLAUDE_REVIEW_PROVIDER", "unknown"),
-        environment.get("CLAUDE_REVIEW_ENDPOINT", ""),
+        provider,
+        SOPHEA_CHAT_URL if provider == "sophea" else environment.get("CLAUDE_REVIEW_ENDPOINT", ""),
         primary, kind="claude",
     )
     for stage in ("PRIMARY", "PRIMARY_FINALIZE", "RETRY", "FALLBACK", "FALLBACK_FINALIZE", "FALLBACK_RETRY"):

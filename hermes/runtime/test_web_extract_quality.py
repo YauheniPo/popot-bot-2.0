@@ -45,6 +45,7 @@ class WebExtractQualityTests(unittest.TestCase):
         self.eligible = mock.Mock(return_value=True)
         modules = {
             'tools': ModuleType('tools'),
+            'tools.results': SimpleNamespace(spill_session_text=mock.Mock()),
             'tools.tool_backend_helpers': SimpleNamespace(selection_error=mock.Mock(), selection_exists=mock.Mock()),
             'utils.url_safety': SimpleNamespace(normalize_url_for_request=lambda url: url,
                                                 async_is_safe_url=mock.AsyncMock(return_value=True)),

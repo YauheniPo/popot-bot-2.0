@@ -128,7 +128,7 @@ services:
   # The node-exporter image is used only as a Prometheus metrics provider.
   # It deliberately has no macOS host mounts or host-level metrics access.
   metrics-provider:
-    image: quay.io/prometheus/node-exporter:v1.12.1@sha256:1b4e4438faca4dd7e001dd445d161a4a2091b0fededa84093b3a8dfeae1f1be0
+    image: quay.io/prometheus/node-exporter:v1.13.1@sha256:011e2d12c5bff759b90804bda642664775d7b4b127bf5148539bb82d3f590bb7
     container_name: hermes-local-metrics-provider
     command:
       - --collector.textfile.directory=/metrics
@@ -150,7 +150,7 @@ services:
       - hermes_observability
 
   prometheus:
-    image: prom/prometheus:v3.15.1@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
     container_name: hermes-local-prometheus
     command:
       - --config.file=/etc/prometheus/prometheus.yml
@@ -178,7 +178,7 @@ services:
       - metrics-provider
 
   grafana:
-    image: grafana/grafana:13.3.0@sha256:488984b716c0862639f91a698adbe2862677a5a07bad42da5f03f3030883b205
+    image: grafana/grafana:13.4.0@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2
     container_name: hermes-local-grafana
     env_file:
       - path: ./grafana.env
@@ -189,7 +189,7 @@ services:
       GF_USERS_ALLOW_SIGN_UP: "false"
       # Same plugin and version as vps_observability.grafana.sqlite_plugin_version;
       # downloaded from grafana.com on container start.
-      GF_INSTALL_PLUGINS: frser-sqlite-datasource 4.0.6
+      GF_PLUGINS_PREINSTALL_SYNC: frser-sqlite-datasource@4.1.3
     volumes:
       - ../observability/grafana/provisioning:/etc/grafana/provisioning:ro
       - hermes_local_test_grafana:/var/lib/grafana

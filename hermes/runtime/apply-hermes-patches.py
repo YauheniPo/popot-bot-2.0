@@ -634,10 +634,10 @@ _PATCHES: list[tuple[str, str, str, str]] = [
     (
         _CRONJOB_TOOLS_PATH,
         _PREFIX + " exact manual run output excerpt",
-        '''def _latest_job_output_excerpt(job_id: str, max_chars: int = 2000) -> Optional[str]:
+        '''def _latest_job_output_excerpt(job_id: str, max_chars: int = 2000, *, execution_id=None) -> Optional[str]:
 ''',
         '''# Local Hermes: exact manual run output excerpt
-def _latest_job_output_excerpt(job_id: str, max_chars: int = 2000, *, output_file=None) -> Optional[str]:
+def _latest_job_output_excerpt(job_id: str, max_chars: int = 2000, *, execution_id=None, output_file=None) -> Optional[str]:
 ''',
     ),
     (
@@ -650,24 +650,34 @@ def _latest_job_output_excerpt(job_id: str, max_chars: int = 2000, *, output_fil
         text = files[-1].read_text(encoding="utf-8-sig", errors="replace").strip()
         if not text:
             return None
+        # Check after reading: a newer run may already own the latest file.
+        if execution_id:
+            if (latest_execution(job_id) or {}).get("id") != execution_id:
+                return None
         if len(text) > max_chars:
-            text = text[:max_chars] + f"\\n… (truncated; full output: {files[-1]})"
+            path = to_agent_visible_cache_path(str(files[-1]), host_spill=True)
 ''',
         '''        # Local Hermes: manual run response only
+        from pathlib import Path
+
         if not output_file:
             return None  # No file from this execution; never fall back to an older run.
         path = Path(output_file)
         if path.is_symlink() or path.resolve().parent != (get_cron_output_dir() / job_id).resolve():
             return None
-        text = path.read_text(encoding="utf-8-sig", errors="replace").strip()
-        # Upstream documents include the full skill/prompt before the actual answer.
-        # Managed competitor output is already the rendered report without that wrapper.
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        # The native reader validates character counts, including the final newline.
         if text.startswith("# Cron Job:"):
-            text = text.rpartition("\\n## Response\\n")[2].strip()
+            from cron.scheduler_prompt import _archive_answer
+            text = _archive_answer(text) if "\\n## Response\\n" in text else None
+        else:
+            text = text.strip()  # Managed digests are already rendered.
         if not text:
             return None
+        if execution_id and (latest_execution(job_id) or {}).get("id") != execution_id:
+            return None
         if len(text) > max_chars:
-            text = text[:max_chars] + f"\\n… (truncated; full output: {path})"
+            path = to_agent_visible_cache_path(str(path), host_spill=True)
 ''',
     ),
     (
@@ -693,12 +703,23 @@ def _latest_job_output_excerpt(job_id: str, max_chars: int = 2000, *, output_fil
     (
         _CRONJOB_TOOLS_PATH,
         _PREFIX + " manual run successful output only",
-        '''    excerpt = _latest_job_output_excerpt(job_id) if reached_nobody else None
+        '''    excerpt = None
+    if not deliver or deliver == "local":
+        excerpt = _latest_job_output_excerpt(job_id)
+    elif (execution_id and refreshed.get("last_delivery_reached_none")
+          and refreshed.get("last_delivery_reached_none_execution_id") == execution_id):
+        excerpt = _latest_job_output_excerpt(job_id, execution_id=execution_id)
 ''',
         '''    # Local Hermes: manual run successful output only
-    may_show_output = reached_nobody and outcome not in ("delivered", "queued", "unverified")
-    excerpt = (_latest_job_output_excerpt(job_id, output_file=res.get("output_file"))
-               if may_show_output and res.get("success") and res.get("execution_status") == "completed" else None)
+    excerpt = None
+    if (res.get("success") and res.get("execution_status") == "completed"
+            and outcome not in ("delivered", "queued", "unverified")):
+        if not deliver or deliver == "local":
+            excerpt = _latest_job_output_excerpt(job_id, output_file=res.get("output_file"))
+        elif (execution_id and res.get("execution_id") == execution_id
+              and refreshed.get("last_delivery_reached_none")
+              and refreshed.get("last_delivery_reached_none_execution_id") == execution_id):
+            excerpt = _latest_job_output_excerpt(job_id, execution_id=execution_id, output_file=res.get("output_file"))
 ''',
     ),
     (
@@ -935,11 +956,9 @@ class GatewayTurnPersistenceMixin:
     (
         _GATEWAY_TURN_PERSISTENCE_PATH,
         _PREFIX + " deliver Telegram model route",
-        '''        adapter = self._delivery_adapter_for(source)
-        # Auto voice reply (TTS audio before the text) unless streaming TTS already delivered audio.
+        '''        # Auto voice reply (TTS audio before the text) unless streaming TTS already delivered audio.
 ''',
-        '''        adapter = self._delivery_adapter_for(source)
-        # Local Hermes: deliver Telegram model route
+        '''        # Local Hermes: deliver Telegram model route
         model_route = (
             _local_telegram_model_route(agent_result)
             if source.platform == Platform.TELEGRAM and response and not _intentional_silence else ""
@@ -2391,7 +2410,7 @@ _PATCHES.append((
 
 _PATCHES.append((
     _CRON_SCHEDULER_PATH, _PREFIX + " guarded report execution",
-    '    if job_executes_in_gateway(job) and owner_execution is None:\n',
+    '    if job_executes_in_gateway(job) and owner_execution is None:  # gates first: a suppressed tick admits nothing\n',
     '''    # Local Hermes: guarded report execution
     # The guard owns a local artifact lock and bounded repair callback. Keep it
     # with the firing worker through validation, confirmed delivery and commit.

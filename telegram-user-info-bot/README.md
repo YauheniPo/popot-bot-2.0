@@ -36,6 +36,12 @@ A missing field can mean that it is not applicable, hidden by privacy settings,
 or was not returned by Telegram. Raw responses are included without field
 filtering, so new Bot API fields will also appear in the report.
 
+Report schema 5 follows [Bot API 10.5](https://core.telegram.org/bots/api-changelog).
+The availability list for private chats now includes `share_theme` and
+`ton_wallet_card`. It drops the obsolete `can_send_gift` flag. The user
+section omits bot capabilities that Telegram now lists under `BotFullInfo`.
+Raw updates and `getChat` responses remain intact.
+
 ## Voluntarily sharing data
 
 1. Send `/share` to the bot in a private chat.

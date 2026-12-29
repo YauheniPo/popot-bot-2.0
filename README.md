@@ -159,6 +159,7 @@ these values and chooses the corresponding GitHub Actions **Secret**:
 | `ollama-cloud` | `OLLAMA_API_KEY` |
 | `openrouter` | `OPENROUTER_API_KEY` |
 | `nous` (Nous Portal) | `NOUS_API_KEY` |
+| `sophea` (Claude Code primary and Observable) | `SOPHEA_API_KEY` |
 
 The preflight script requires `DIRECT_REVIEW_PROVIDER` (or its compatibility
 alias `REVIEW_PROVIDER`) to be set explicitly. Older callers may have relied on
@@ -204,9 +205,10 @@ Free Nous chat requests include the anonymous tag `user=ci-review` during
 both preflight and review. Portal rejected untagged requests with HTTP 400.
 On 2026-12-12, Solar Mini 4.5 passed the tagged Chat Completions probe but
 rejected the Messages tools probe with HTTP 400 even with the same tag.
-Claude and Observable require an
-Anthropic-compatible route; NVIDIA's direct Chat Completions endpoint does not
-supply one. Claude runs a short smoke test before starting:
+Claude Code requires an Anthropic-compatible route. The workflow supplies
+a local Messages adapter for Sophea. Observable uses Chat Completions for
+Sophea and Messages for its other providers. NVIDIA's direct endpoint
+only supports Chat Completions. Claude runs a short smoke test before starting:
 it checks tool calling and the exact review JSON contract in separate requests.
 The Claude smoke test uses up to two attempts with a 90-second timeout per check, so an
 unavailable or incompatible model is reported before the full Claude run.
@@ -230,7 +232,7 @@ Direct API
 
 The reviewers run **sequentially**, including when an earlier reviewer fails.
 Observable waits for Claude's complete review, recovery and publication gate,
-avoiding overlapping requests against their shared provider quota. `1` runs only Direct
+avoiding overlapping requests when both use the same provider. `1` runs only Direct
 API; `2` runs both agent reviewers
 without Direct API. Owner-only, same-repository and non-draft safeguards apply
 to all three. A newer revision cancels the previous run.
@@ -249,23 +251,24 @@ identity variables or credentials are required. Each publishes its own PR
 summary and inline findings. The Observable reviewer never resolves or replies
 to other reviewers' threads, so it cannot mutate their review discussions.
 
-The three PR reviewers use six distinct free models. Direct API can use
-[Nous Portal](https://inference-api.nousresearch.com/v1/models) on a separate
-quota. Both Messages reviewers stay on OpenRouter. Their backups can cover
-a model-specific failure but share the same account-wide free quota.
+Claude Code and Observable share the same free primary model and
+[Sophea quota](https://platform.sophea.ai/docs/quickstart). They run separate
+reviews with different OpenRouter fallbacks.
+Direct API can fall back to [Nous Portal](https://inference-api.nousresearch.com/v1/models).
 
-| Reviewer | OpenRouter primary | Fallback provider | Fallback model |
-| --- | --- | --- | --- |
-| Direct API | `recursive/flint-v1.1:free` | Nous | `upstage/solar-mini-4-5:free` |
-| Claude Code | `nvidia/nemotron-3.5-lightning:free` | OpenRouter | `z-ai/glm-5.3:free` |
-| Observable | `nvidia/nemotron-3-ultra-550b-a55b:free` | OpenRouter | `google/gemma-4-31b-it:free` |
+| Reviewer | Primary provider | Primary model | Fallback provider | Fallback model |
+| --- | --- | --- | --- | --- |
+| Direct API | OpenRouter | `recursive/flint-v1.1:free` | Nous | `upstage/solar-mini-4-5:free` |
+| Claude Code | Sophea | `qwen4-35b-a3b:free` | OpenRouter | `z-ai/glm-5.3:free` |
+| Observable | Sophea | `qwen4-35b-a3b:free` | OpenRouter | `particle-ai/particle-1:free` |
 
 GitHub Actions variables override the YAML defaults. Keep both in sync when
 changing a route.
 Check [available endpoints](https://openrouter.ai/api/v1/models) and zero input
-and output prices before changing models. For Claude Code, check that the
-endpoint advertises `supports_tool_choice.function=true`. The tools probe
-forces a named function. Direct API uses Chat Completions without tools.
+and output prices before changing models. For Claude Code on OpenRouter, check
+that the endpoint advertises `supports_tool_choice.function=true`. On Sophea and
+Ollama Cloud the probe uses automatic tool selection and verifies the returned
+function name and arguments. Direct API uses Chat Completions without tools.
 Only a successful run confirms that a route works with the CI credentials
 and review contract.
 
@@ -464,7 +467,19 @@ in the repository and can be applied from the pull request's Labels menu.
 
 Configure each fallback model together with its matching `*_FALLBACK_PROVIDER`;
 the provider may differ from the primary. Workflows supply the documented defaults
-when repository variables are unset. `CLAUDE_REVIEW_BASE_URL` overrides only the
+when repository variables are unset.
+
+With `CLAUDE_REVIEW_PROVIDER=sophea`, the Claude job starts a temporary
+[Messages API gateway](https://code.claude.com/docs/en/llm-gateway-protocol)
+on an ephemeral loopback port. Only the gateway step receives `SOPHEA_API_KEY`
+in this job. Preflight, the primary SDK session, finalization and retry use a
+masked job-local token. The gateway accepts only the configured `:free` model,
+ignores `CLAUDE_REVIEW_BASE_URL` and sends requests over HTTPS to Sophea's
+Chat Completions API. It validates each upstream stream before returning
+Messages events to Claude Code. The job stops the gateway before fallback.
+The OpenRouter fallback uses its own endpoint and key.
+
+For other providers, `CLAUDE_REVIEW_BASE_URL` overrides only the
 primary provider's Claude endpoint while keeping the
 selected provider's credentials; it must accept Claude Code's API and tool calls.
 For NVIDIA, the hosted Chat Completions endpoint is used by the direct reviewer.
@@ -488,17 +503,19 @@ free fallback after confirmed daily exhaustion. A separately configured provider
 can still be tried. OpenRouter routes must use existing free model IDs; adding
 `:free` to a paid model ID does not create a free route.
 
-The defaults in the route table above use Nous and OpenRouter. Their existing
-`NOUS_API_KEY` and `OPENROUTER_API_KEY` Actions secrets supply credentials.
+The default routes use the `NOUS_API_KEY`, `OPENROUTER_API_KEY` and
+`SOPHEA_API_KEY` Actions secrets.
 Repository variables override the defaults; update stale model/provider pairs
 together. Leave `CLAUDE_REVIEW_BASE_URL` and `OBSERVABLE_REVIEW_BASE_URL` unset
 when using standard endpoints. A successful probe establishes compatibility for
 that request, not future uptime or review accuracy on all code.
 
-The `review-results` job checks that **every selected method** actually returned
-and published a validated result. A green diagnostic/publication step is not
-proof of a completed review. Missing results fail this aggregate check even when
-the individual corroborating jobs use `continue-on-error` to publish diagnostics.
+The `review-results` job requires validated, published results from Direct API
+and Claude Code in mode `0`, Direct API alone in mode `1`, and Claude Code alone
+in mode `2`. Observable Messages provides an additional review in modes `0` and
+`2`. A partial or failed Observable review does not fail the aggregate check.
+Check the Observable report for the number of validated chunks, since the job
+can successfully publish a failure report.
 Direct preflight **and review/publication failures** and Claude preflight reasons are reported on the PR;
 Observable reports completed, failed and skipped chunks. Retry only after the
 reported cooldown/reset or after fixing the model/provider configuration.
@@ -628,8 +645,15 @@ Manual/Azure review uses `MANUAL_REVIEW_MAX_CHUNKS` and
 
 ### Observable reviewer: progress and failure handling
 
-The third reviewer uses a separate streaming Messages API tool loop, not the
-Claude Code SDK. It can only Read, Glob and literal-Grep tracked regular files
+Observable runs its own streaming tool loop. With `OBSERVABLE_REVIEW_PROVIDER=sophea`,
+the primary requires a `:free` model and sends requests to
+`https://platform.sophea.ai/api/v1/chat/completions`. The same rules apply to
+Sophea as a fallback. Sophea always ignores `OBSERVABLE_REVIEW_BASE_URL`.
+The OpenRouter fallback uses the Messages API. The Sophea adapter translates tool calls and
+results and requires a matching finish reason and `[DONE]` before accepting a turn.
+Both routes use the same read-only tools and final JSON checks.
+
+The reviewer can only Read, Glob and literal-Grep tracked regular files
 and a generated diff; it cannot execute shell commands or read symlink targets,
 untracked credentials or `.git`. Reads and searches are bounded; the prompt
 requires it to disclose any unreviewed scope. The full base-to-head diff is
@@ -792,9 +816,10 @@ comments. A separate GitHub Actions job authenticates with OIDC on pushes to
 GitHub artifacts. [Codecov dashboard](https://app.codecov.io/github/YauheniPo/popot-bot-2.0)
 
 Before Hermes coverage tests, the workflow installs Ansible collections from
-`hermes/ansible/requirements.yml`, including `ansible.posix` for the real
-synchronization tests. Installation gets up to three attempts; failure stops
-the job before tests and scanning.
+`hermes/ansible/requirements.yml`. Both Hermes CI and Sonar fetch `ansible.posix`
+from its upstream GitHub repository at a pinned commit so a Galaxy API outage
+doesn't block the synchronization tests. If installation fails three times,
+the job stops before tests and scanning.
 
 Sonar checks only new-code conditions in pull requests; both new-code and overall
 conditions apply on `main`. Thus the 75% overall threshold is not a pre-merge PR

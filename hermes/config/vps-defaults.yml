@@ -16,13 +16,13 @@ vps_deploy:
     # Upstream branch passed to the installer; commit remains the exact pin.
     branch: main
     # Expected native runtime version verified after installation.
-    version: "1.0.2"
+    version: "1.0.8"
     # Human-readable upstream release label shown in deployment logs.
-    release: v1.0.2
+    release: v1.0.8
     # Exact source revision; Ansible updates Hermes only when this differs.
-    commit: 750c82d8c6ea29fe0d431cd71d4baef86692eb64
+    commit: a6a705983d77be85fa50121eb5f7768f4f6c321d
     # Expected checksum of install.sh downloaded from that exact commit.
-    installer_sha256: 834210f073bf44b46d7831cb909287a5582de9dcad322c76e8fd7a70339faa39
+    installer_sha256: 4ce214a9ab9b862c1c950f2fa7fc5cb7d8da4e62fae82e3f775e82ce8ed0265c
   # Local directory for this repository's managed deployment files. It is not
   # part of the upstream Hermes Agent checkout.
   bundle:
@@ -258,7 +258,7 @@ vps_hermes:
 vps_external_skills:
   last30days:
     repository: https://github.com/mvanhorn/last30days-skill.git
-    revision: "2107c767942af0e3b15c387f6ef3509179c5e91d"
+    revision: "d95277f2d684b4004383158cd71772e82dfd5cdb"
     checkout_dir: /opt/hermes-external-skills/last30days
   matt_pocock_engineering:
     enabled: true
@@ -273,7 +273,7 @@ vps_external_skills:
 # Secrets: hermes_secret_env.API_SERVER_KEY and HERMES_WORKSPACE_PASSWORD in Vault.
 vps_workspace_ui:
   revision: c631425d8baa933f8c61d8447040f4ec8b5f571c
-  pnpm_version: "10.34.9"
+  pnpm_version: "10.34.10"
   bind_address: 127.0.0.1
   port: 3002
   api_port: 8642
@@ -520,7 +520,7 @@ vps_observability:
     port: 3000
     admin_user: hermes
     # frser-sqlite-datasource: Grafana reads route analytics from the SQLite snapshot.
-    sqlite_plugin_version: 4.0.6
+    sqlite_plugin_version: 4.1.3
   prometheus:
     bind_address: 127.0.0.1
     port: 9090

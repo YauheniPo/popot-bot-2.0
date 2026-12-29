@@ -14,6 +14,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 OBSERVABILITY = Path(__file__).resolve().parent
 DASHBOARD = OBSERVABILITY / "grafana" / "provisioning" / "dashboards" / "hermes" / "hermes-overview.json"
 DATASOURCE = OBSERVABILITY / "grafana" / "provisioning" / "datasources" / "sqlite.yml"
@@ -108,6 +110,13 @@ class DashboardSqlTests(unittest.TestCase):
             connection.execute("PRAGMA query_only = 1")  # the plugin's default path option
             cursor = connection.execute(grafana_sql(target["rawQueryText"]))
             return [column[0] for column in cursor.description], cursor.fetchall()
+
+    def test_docker_installs_the_managed_sqlite_version_before_provisioning(self) -> None:
+        settings = yaml.safe_load((OBSERVABILITY.parent / "config/vps-defaults.yml").read_text())
+        compose = yaml.safe_load((OBSERVABILITY.parent / "docker/docker-compose.local.yml").read_text())
+        version = settings["vps_observability"]["grafana"]["sqlite_plugin_version"]
+        environment = compose["services"]["grafana"]["environment"]
+        self.assertEqual(environment.get("GF_PLUGINS_PREINSTALL_SYNC"), f"frser-sqlite-datasource@{version}")
 
     def test_datasource_is_provisioned_for_the_snapshot(self) -> None:
         text = DATASOURCE.read_text(encoding="utf-8")
